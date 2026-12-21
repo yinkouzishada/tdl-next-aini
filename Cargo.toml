@@ -10,7 +10,7 @@ members = [
     "crates/tdl-cli",
     "crates/tdl-testkit",
 ]
-exclude = ["benches/rust_baseline"]
+exclude = ["benches/rust_baseline", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.2.4"
