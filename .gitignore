@@ -19,3 +19,6 @@ tdln_bench_summary.md
 __pycache__/
 node_modules/
 .codegraph/
+
+# local workspace memory
+.workbuddy/
