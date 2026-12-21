@@ -1,10 +1,24 @@
 //! TDL Next desktop application shell (Tauri 2).
 //!
-//! The transfer engine is embedded in this process (see `tdl-engine`); M0 only boots the
-//! window. Command handlers and the engine bridge are added from M1 onwards.
+//! Embeds the headless `tdl-engine` in-process (plan A). M1 adds account management,
+//! the login wizard (QR / phone code / Telegram Desktop import) and the chat list.
 
+mod commands;
+pub mod state;
+
+use tauri::Manager;
+
+use state::DesktopState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            let state = tauri::async_runtime::block_on(DesktopState::open());
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(commands::handler())
         .run(tauri::generate_context!())
-        .expect("error while running Tauri application");
+        .expect("error while running tauri application");
 }

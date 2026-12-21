@@ -16,6 +16,20 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 
+tdl-core = { path = "../../../crates/tdl-core" }
+tdl-engine = { path = "../../../crates/tdl-engine" }
+tdl-protocol = { path = "../../../crates/tdl-protocol" }
+tdl-storage = { path = "../../../crates/tdl-storage" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+zeroize = "1"
+
+[dev-dependencies]
+tdl-testkit = { path = "../../../crates/tdl-testkit" }
+tempfile = "3"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
