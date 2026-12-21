@@ -49,3 +49,66 @@ export function chatTypeLabel(type: string): string {
 export function accountSubtitle(account: AccountDto): string {
   return account.username ? `@${account.username}` : `user ${account.user_id ?? "未知"}`;
 }
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "未知";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unit]}`;
+}
+
+export function formatSpeed(bytesPerSec: number | null | undefined): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return "—";
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+export function formatEta(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
+  const total = Math.round(seconds);
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  if (minutes < 60) return `${minutes} 分 ${secs} 秒`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} 小时 ${minutes % 60} 分`;
+}
+
+export function progressPercent(done: number, total: number): number {
+  if (!total || total <= 0) return 0;
+  return Math.max(0, Math.min(100, (done / total) * 100));
+}
+
+export function baseName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+export function transferStateLabel(state: string): string {
+  switch (state) {
+    case "Queued":
+      return "排队中";
+    case "Resolving":
+      return "解析中";
+    case "Running":
+      return "下载中";
+    case "Paused":
+      return "已暂停";
+    case "WaitingRateLimit":
+      return "限流等待";
+    case "Completed":
+      return "已完成";
+    case "Failed":
+      return "失败";
+    case "Canceled":
+      return "已取消";
+    default:
+      return state || "未知";
+  }
+}

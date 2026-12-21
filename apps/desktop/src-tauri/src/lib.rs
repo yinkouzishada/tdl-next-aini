@@ -14,7 +14,9 @@ use state::DesktopState;
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            let handle = app.handle().clone();
             let state = tauri::async_runtime::block_on(DesktopState::open());
+            tauri::async_runtime::block_on(state.attach_app(handle));
             app.manage(state);
             Ok(())
         })

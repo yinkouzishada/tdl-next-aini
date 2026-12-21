@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactElement } from "rea
 import { listen } from "@tauri-apps/api/event";
 import AccountsPage from "./pages/AccountsPage";
 import ChatsPage from "./pages/ChatsPage";
+import DownloadPage from "./pages/DownloadPage";
 import {
   IconAccounts,
   IconChats,
@@ -11,7 +12,7 @@ import {
 import { api, errorText, type BootstrapInfo } from "./lib/api";
 import { accountName, initials } from "./lib/format";
 
-type PageId = "accounts" | "chats" | "transfers" | "settings";
+type PageId = "accounts" | "chats" | "downloads" | "settings";
 
 interface Toast {
   id: number;
@@ -30,8 +31,8 @@ const NAV: {
 }[] = [
   { id: "accounts", label: "账号", icon: IconAccounts, enabled: true, title: "账号", desc: "登录、切换与退出 Telegram 账号" },
   { id: "chats", label: "会话", icon: IconChats, enabled: true, title: "会话", desc: "浏览可访问的私聊、群组与频道" },
-  { id: "transfers", label: "传输", icon: IconTransfers, badge: "M2", enabled: false, title: "传输队列", desc: "下载 / 上传 / 转发任务与断点续传" },
-  { id: "settings", label: "设置", icon: IconSettings, badge: "M2", enabled: false, title: "设置与诊断", desc: "并发调优、代理、存储与体检" },
+  { id: "downloads", label: "下载", icon: IconTransfers, enabled: true, title: "新建下载", desc: "从链接或导出文件解析媒体并下载，支持过滤、预览与断点续传" },
+  { id: "settings", label: "设置", icon: IconSettings, badge: "后续", enabled: false, title: "设置与诊断", desc: "并发调优、代理、存储与体检" },
 ];
 
 export default function App() {
@@ -131,7 +132,7 @@ export default function App() {
               title={boot?.signed_in ? "已登录" : "未登录"}
             />
           </div>
-          <span className="version">v{boot?.version ?? "0.1.0"} · M1</span>
+          <span className="version">v{boot?.version ?? "0.1.0"} · M2</span>
         </div>
       </aside>
 
@@ -153,7 +154,7 @@ export default function App() {
         </header>
 
         <main className="content">
-          {page === "accounts" ? (
+          <div hidden={page !== "accounts"}>
             <AccountsPage
               boot={boot}
               loadError={loadError}
@@ -161,16 +162,17 @@ export default function App() {
               onBootUpdate={applyBoot}
               onToast={pushToast}
             />
-          ) : null}
-          {page === "chats" ? <ChatsPage boot={boot} onGoAccounts={() => setPage("accounts")} /> : null}
-          {page === "transfers" || page === "settings" ? (
+          </div>
+          <div hidden={page !== "chats"}>
+            <ChatsPage boot={boot} onGoAccounts={() => setPage("accounts")} />
+          </div>
+          <div hidden={page !== "downloads"}>
+            <DownloadPage boot={boot} onGoAccounts={() => setPage("accounts")} onToast={pushToast} />
+          </div>
+          {page === "settings" ? (
             <div className="page">
               <div className="card empty-card">
-                <p>
-                  {page === "transfers"
-                    ? "传输队列（新建下载、进度、暂停/取消/续传与吞吐曲线）将在 M2 阶段接入引擎的调度器与事件总线。"
-                    : "设置页（并发调优、代理、数据目录与诊断）将在后续阶段开放。"}
-                </p>
+                <p>设置页（并发调优、代理、数据目录与诊断）将在后续阶段开放。</p>
               </div>
             </div>
           ) : null}

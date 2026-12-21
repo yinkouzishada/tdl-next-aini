@@ -29,7 +29,7 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 |---|---|---|
 | M0 | 工具链、仓库骨架、空窗口可启动 | 已完成（tag `gui-m0`） |
 | M1 | 引擎内嵌、登录向导、账号与会话列表 | 已完成（tag `gui-m1`） |
-| M2 | 下载闭环：新建 → 队列 → 实时进度 → 暂停/取消/续传 → 吞吐曲线 | 待开始 |
+| M2 | 下载闭环：新建下载 → 队列 → 实时进度 → 暂停/取消/续传 → 吞吐曲线 | 进行中：新建下载（预览 + 启动 + 实时进度 + 取消 + 完成汇总）已完成，队列页/历史页/吞吐曲线待做 |
 | M3 | 聊天浏览、媒体网格、上传/转发、本地推流 | 待开始 |
 | M4 | NSIS 安装包、图标、首次启动引导 | 待开始 |
 
@@ -52,11 +52,29 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 
 成功登录 / 切换 / 登出时向前端广播 `session://changed` 事件。
 
+## M2 第一段：新建下载（src-tauri）
+
+- 引擎事件桥：`DesktopState::attach_app` 立即订阅当前引擎的 `EngineEvent` 广播，逐条转发为 Tauri 事件 `engine://event`（`Lagged` 时发 `engine://resync`）；切换命名空间时在 `rebind` 中重启桥。
+- 下载任务在 tokio 任务里跑 `EngineHandle::submit_download`，完成时写回作业表并广播 `download://finished`；`get_download_job` 可补查（防丢事件）。
+
+| 命令 | 说明 |
+|---|---|
+| `get_download_defaults` | 命名空间、是否已登录、默认下载目录（`TDLN_DOWNLOAD_DIR` 或 `Downloads\TDL Next`）、默认模板、数据目录 |
+| `preview_download(req)` | 调 `preview_download` 返回计划清单（目标路径/大小/来源）与跳过计数、冲突失败，不落盘 |
+| `start_download(req)` | 后台启动 `submit_download`（默认 `continue_resume`，`restart` 时关闭），立即返回 `jobId` |
+| `cancel_download(job_id)` | 取消整批下载（取消作业的 `CancelToken`） |
+| `get_download_job(job_id)` | 查询已结束作业的结果（`completed` 含 `taskId/destination/totalBytes/resumedBytes`、`failed`、跳过计数） |
+
+`DownloadRequest` 为 camelCase 字段：`sources[]`、`dir?`、`template?`、`includeExts[]`、`excludeExts[]`、`mimeFilters[]`、`minSize?`/`maxSize?`（字节）、`rewriteExt/skipSame/desc/takeout/group/restart/overwrite`。扩展名与 MIME 在服务端统一归一化（去点、小写、按逗号/空白拆分）。
+
+前端「下载」页：来源 textarea、保存目录/模板、扩展名/MIME/大小过滤、7 个选项开关、「预览计划」与「开始下载」；实时任务卡片读取 `engine://event`（`TaskAdded/TaskProgress/TaskStateChanged/TaskDestinationChanged`），完成面板展示成功文件与续传复用字节。
+
 ## 测试
 
 ```bash
 cd apps/desktop/src-tauri
-cargo test --test m1_flow     # 离线 E2E：mock Telegram 集群上完成验证码登录→账号列表→会话→登出
+cargo test --test m1_flow          # 离线 E2E：验证码登录→账号列表→会话→登出
+cargo test --test m2_download_flow # 离线 E2E：预览（过滤归一化/排除/互斥）→ 启动下载落盘校验 → skip_same 二次运行
 ```
 
 测试通过 `TDLN_DATA_DIR`、`TDLN_MTPROTO_ENDPOINT`、`TDLN_TEST_DC_PUBKEY` 指向仓库自带的 `MockTelegramCluster`，不访问真实网络。

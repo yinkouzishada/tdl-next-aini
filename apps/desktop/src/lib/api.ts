@@ -69,6 +69,76 @@ export interface ChatsPayload {
   chats: ChatDialogRecord[];
 }
 
+export interface DownloadDefaults {
+  namespace: string;
+  signedIn: boolean;
+  defaultDir: string;
+  template: string;
+  dataDir: string;
+}
+
+export interface DownloadRequest {
+  sources: string[];
+  dir?: string | null;
+  template?: string | null;
+  includeExts: string[];
+  excludeExts: string[];
+  mimeFilters: string[];
+  minSize?: number | null;
+  maxSize?: number | null;
+  rewriteExt: boolean;
+  skipSame: boolean;
+  desc: boolean;
+  takeout: boolean;
+  group: boolean;
+  restart: boolean;
+  overwrite: boolean;
+}
+
+export interface PreviewItem {
+  peerId: number;
+  messageId: number;
+  destination: string;
+  totalBytes: number | null;
+}
+
+export interface FailedDownload {
+  source: string;
+  error: string;
+}
+
+export interface DownloadPreview {
+  items: PreviewItem[];
+  skippedExisting: number;
+  skippedFiltered: number;
+  skippedDeleted: number;
+  failed: FailedDownload[];
+  takeoutWarning: string | null;
+}
+
+export interface CompletedDownload {
+  taskId: string;
+  destination: string;
+  totalBytes: number;
+  resumedBytes: number;
+}
+
+export interface DownloadFinished {
+  jobId: string;
+  ok: boolean;
+  error: string | null;
+  completed: CompletedDownload[];
+  skippedExisting: number;
+  skippedFiltered: number;
+  skippedDeleted: number;
+  failed: FailedDownload[];
+  takeoutWarning: string | null;
+}
+
+export interface StartDownload {
+  jobId: string;
+}
+
 export const api = {
   bootstrap: () => invoke<BootstrapInfo>("get_bootstrap"),
   switchAccount: (namespace: string) => invoke<BootstrapInfo>("switch_account", { namespace }),
@@ -89,6 +159,11 @@ export const api = {
     logoutDesktop: boolean;
   }) => invoke<AuthStep>("import_desktop", args),
   listChats: () => invoke<ChatsPayload>("list_chats"),
+  downloadDefaults: () => invoke<DownloadDefaults>("get_download_defaults"),
+  previewDownload: (req: DownloadRequest) => invoke<DownloadPreview>("preview_download", { req }),
+  startDownload: (req: DownloadRequest) => invoke<StartDownload>("start_download", { req }),
+  cancelDownload: (jobId: string) => invoke<void>("cancel_download", { jobId }),
+  getDownloadJob: (jobId: string) => invoke<DownloadFinished | null>("get_download_job", { jobId }),
 };
 
 export function errorText(error: unknown): string {
