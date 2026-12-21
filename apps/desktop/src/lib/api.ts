@@ -139,6 +139,63 @@ export interface StartDownload {
   jobId: string;
 }
 
+export interface TaskDto {
+  id: string;
+  namespace: string;
+  kind: string;
+  state: string;
+  destination: string | null;
+  totalBytes: number;
+  bytesDone: number;
+  fileName: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  attempt: number;
+  lastError: string | null;
+  rateLimitUntilMs: number | null;
+}
+
+export interface HistoryDto {
+  id: number;
+  taskId: string;
+  kind: string;
+  finalState: string;
+  destination: string | null;
+  totalBytes: number;
+  durationMs: number;
+  completedAtMs: number;
+  errorSummary: string | null;
+}
+
+export interface TransfersPayload {
+  namespace: string;
+  tasks: TaskDto[];
+  history: HistoryDto[];
+}
+
+export interface ResumeTransfer {
+  taskId: string;
+}
+
+export interface TransferNotice {
+  taskId: string;
+  message: string;
+}
+
+export interface NetworkSettings {
+  mode: "auto" | "direct" | "manual";
+  url: string;
+  effective: string;
+  envProxy: string;
+  dataDir: string;
+  namespace: string;
+  version: string;
+  threads: number;
+  limit: number;
+  poolSize: number;
+  partSize: number;
+}
+
 export const api = {
   bootstrap: () => invoke<BootstrapInfo>("get_bootstrap"),
   switchAccount: (namespace: string) => invoke<BootstrapInfo>("switch_account", { namespace }),
@@ -164,6 +221,12 @@ export const api = {
   startDownload: (req: DownloadRequest) => invoke<StartDownload>("start_download", { req }),
   cancelDownload: (jobId: string) => invoke<void>("cancel_download", { jobId }),
   getDownloadJob: (jobId: string) => invoke<DownloadFinished | null>("get_download_job", { jobId }),
+  listTransfers: () => invoke<TransfersPayload>("list_transfers"),
+  pauseTransfer: (taskId: string) => invoke<void>("pause_transfer", { taskId }),
+  cancelTransfer: (taskId: string) => invoke<void>("cancel_transfer", { taskId }),
+  resumeTransfer: (taskId: string) => invoke<ResumeTransfer>("resume_transfer", { taskId }),
+  getNetworkSettings: () => invoke<NetworkSettings>("get_network_settings"),
+  setNetworkProxy: (input: string) => invoke<NetworkSettings>("set_network_proxy", { input }),
 };
 
 export function errorText(error: unknown): string {

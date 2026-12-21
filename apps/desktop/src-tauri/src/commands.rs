@@ -4,7 +4,8 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
     AuthStep, BootstrapInfo, ChatsPayload, DesktopState, DownloadDefaultsDto, DownloadFinishedPayload,
-    DownloadPreviewDto, DownloadRequest, PreparedDto, StartDownloadDto, TdataInspectDto,
+    DownloadPreviewDto, DownloadRequest, NetworkSettingsDto, PreparedDto, ResumeTransferDto,
+    StartDownloadDto, TdataInspectDto, TransfersPayload,
 };
 
 fn emit_session_changed(app: &AppHandle) {
@@ -163,6 +164,44 @@ pub async fn get_download_job(
     Ok(state.get_download_job(job_id).await)
 }
 
+#[tauri::command]
+pub async fn list_transfers(state: State<'_, DesktopState>) -> Result<TransfersPayload, String> {
+    state.list_transfers().await
+}
+
+#[tauri::command]
+pub async fn pause_transfer(state: State<'_, DesktopState>, task_id: String) -> Result<(), String> {
+    state.pause_transfer(task_id).await
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(state: State<'_, DesktopState>, task_id: String) -> Result<(), String> {
+    state.cancel_transfer(task_id).await
+}
+
+#[tauri::command]
+pub async fn resume_transfer(
+    state: State<'_, DesktopState>,
+    task_id: String,
+) -> Result<ResumeTransferDto, String> {
+    state.resume_transfer(task_id).await
+}
+
+#[tauri::command]
+pub async fn get_network_settings(
+    state: State<'_, DesktopState>,
+) -> Result<NetworkSettingsDto, String> {
+    state.get_network_settings().await
+}
+
+#[tauri::command]
+pub async fn set_network_proxy(
+    state: State<'_, DesktopState>,
+    input: String,
+) -> Result<NetworkSettingsDto, String> {
+    state.set_network_proxy(input).await
+}
+
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         get_bootstrap,
@@ -182,5 +221,11 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         start_download,
         cancel_download,
         get_download_job,
+        list_transfers,
+        pause_transfer,
+        cancel_transfer,
+        resume_transfer,
+        get_network_settings,
+        set_network_proxy,
     ]
 }

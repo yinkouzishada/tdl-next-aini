@@ -29,7 +29,7 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 |---|---|---|
 | M0 | 工具链、仓库骨架、空窗口可启动 | 已完成（tag `gui-m0`） |
 | M1 | 引擎内嵌、登录向导、账号与会话列表 | 已完成（tag `gui-m1`） |
-| M2 | 下载闭环：新建下载 → 队列 → 实时进度 → 暂停/取消/续传 → 吞吐曲线 | 进行中：新建下载（预览 + 启动 + 实时进度 + 取消 + 完成汇总）已完成，队列页/历史页/吞吐曲线待做 |
+| M2 | 下载闭环：新建下载 → 队列 → 实时进度 → 暂停/取消/续传 → 吞吐曲线；网络代理设置 | 已完成（tag `gui-m2`） |
 | M3 | 聊天浏览、媒体网格、上传/转发、本地推流 | 待开始 |
 | M4 | NSIS 安装包、图标、首次启动引导 | 待开始 |
 
@@ -69,12 +69,27 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 
 前端「下载」页：来源 textarea、保存目录/模板、扩展名/MIME/大小过滤、7 个选项开关、「预览计划」与「开始下载」；实时任务卡片读取 `engine://event`（`TaskAdded/TaskProgress/TaskStateChanged/TaskDestinationChanged`），完成面板展示成功文件与续传复用字节。
 
+## M2 第二段：传输队列、历史、吞吐曲线与网络代理
+
+| 命令 | 说明 |
+|---|---|
+| `list_transfers` | 读取当前命名空间的未完成任务（`storage.list_unfinished_tasks`，含位图完成字节）与最近 200 条历史（`storage.query_history`） |
+| `pause_transfer(task_id)` / `cancel_transfer(task_id)` | 调 `EngineHandle::pause_task` / `cancel_task`；暂停保留 `.part` 断点 |
+| `resume_transfer(task_id)` | 仅下载任务：用 `get_task` 恢复出 `KernelDownloadRequest`，后台 `resume_download`；失败通过 `transfer://notice` 提示；上传/转发不保存目标会话，需重跑原命令 |
+| `get_network_settings` | 返回代理模式（auto/direct/manual）、生效代理描述、`TDLN_PROXY` 解析值、数据目录与并发参数（只读） |
+| `set_network_proxy(input)` | `""` 跟随 `TDLN_PROXY`、`direct` 直连、否则代理 URL。保存到 `<data_dir>/desktop.json` 后用 `open_for_namespace` 以新代理重建引擎并重启事件桥；失败自动回滚设置与连接 |
+
+- 状态/类型字段（`state/kind/finalState`）与引擎事件保持同一套首字母大写命名（如 `Running` / `Download` / `Completed`）。
+- 前端「传输」页：四格统计（活动/当前速度/本轮峰值/历史数）、吞吐曲线（250ms 采样、60 秒窗口、`svg` 渐变面积图）、队列行（进度条、状态/类型药丸、worker、错误、暂停/恢复/取消）、历史表。页面常驻挂载，切页不丢采样与监听。
+- 前端「设置」页：代理模式三选一 + 地址输入 + 保存并重连（展示当前生效代理与校验错误）；运行信息只读网格。
+
 ## 测试
 
 ```bash
 cd apps/desktop/src-tauri
-cargo test --test m1_flow          # 离线 E2E：验证码登录→账号列表→会话→登出
-cargo test --test m2_download_flow # 离线 E2E：预览（过滤归一化/排除/互斥）→ 启动下载落盘校验 → skip_same 二次运行
+cargo test --test m1_flow           # 离线 E2E：验证码登录→账号列表→会话→登出
+cargo test --test m2_download_flow  # 离线 E2E：预览（过滤归一化/排除/互斥）→ 启动下载落盘校验 → skip_same 二次运行
+cargo test --test m2_queue_proxy    # 离线 E2E：完成后历史入库/队列清空、任务 ID 校验、代理校验/持久化/重建引擎/恢复解析
 ```
 
 测试通过 `TDLN_DATA_DIR`、`TDLN_MTPROTO_ENDPOINT`、`TDLN_TEST_DC_PUBKEY` 指向仓库自带的 `MockTelegramCluster`，不访问真实网络。

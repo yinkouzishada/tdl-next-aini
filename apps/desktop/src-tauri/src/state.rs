@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use tdl_core::{AppConfig, AppProfile, Namespace};
+use tdl_core::{
+    AppConfig, AppProfile, Namespace, ProxyConfig, TransferId, TransferKind, TransferState,
+};
 use tdl_engine::{
     AccountSummary, CancelToken, ChatDialogRecord, DownloadOptions, EngineConfig, EngineError,
-    EngineHandle, LoginStepOutcome, OpenNamespaceOptions, QrStepOutcome, TdataImportOptions,
-    TdataInspection, TwoFactorChallenge, inspect_tdata,
+    EngineHandle, KernelDownloadRequest, LoginStepOutcome, OpenNamespaceOptions, QrStepOutcome,
+    TdataImportOptions, TdataInspection, TwoFactorChallenge, inspect_tdata,
 };
 use tdl_protocol::{CodeToken, GrammersBackend};
 use tdl_storage::{SecretStoreUse, StorageHandle, StorageOptions};
@@ -242,6 +244,153 @@ struct JobRecord {
     outcome: Option<DownloadFinishedPayload>,
 }
 
+/// One persisted unfinished transfer task for the queue view.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDto {
+    pub id: String,
+    pub namespace: String,
+    pub kind: String,
+    pub state: String,
+    pub destination: Option<String>,
+    pub total_bytes: u64,
+    pub bytes_done: u64,
+    pub file_name: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub attempt: u32,
+    pub last_error: Option<String>,
+    pub rate_limit_until_ms: Option<i64>,
+}
+
+/// One finished transfer row for the history view.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryDto {
+    pub id: i64,
+    pub task_id: String,
+    pub kind: String,
+    pub final_state: String,
+    pub destination: Option<String>,
+    pub total_bytes: u64,
+    pub duration_ms: i64,
+    pub completed_at_ms: i64,
+    pub error_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransfersPayload {
+    pub namespace: String,
+    pub tasks: Vec<TaskDto>,
+    pub history: Vec<HistoryDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeTransferDto {
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSettingsDto {
+    /// "auto" (follow TDLN_PROXY), "direct", or "manual".
+    pub mode: String,
+    pub url: String,
+    pub effective: String,
+    pub env_proxy: String,
+    pub data_dir: String,
+    pub namespace: String,
+    pub version: String,
+    pub threads: usize,
+    pub limit: usize,
+    pub pool_size: usize,
+    pub part_size: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferNotice {
+    pub task_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GuiSettings {
+    #[serde(default)]
+    proxy: Option<String>,
+}
+
+fn load_gui_settings(path: &std::path::Path) -> GuiSettings {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => GuiSettings::default(),
+    }
+}
+
+fn save_gui_settings(path: &std::path::Path, settings: &GuiSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| map_err("创建设置目录失败", e))?;
+    }
+    let body = serde_json::to_string_pretty(settings).map_err(|e| map_err("序列化设置失败", e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|e| map_err("写入设置失败", e))?;
+    std::fs::rename(&tmp, path).map_err(|e| map_err("保存设置失败", e))?;
+    Ok(())
+}
+
+fn describe_proxy(proxy: &ProxyConfig) -> String {
+    match proxy {
+        ProxyConfig::Direct => "直连（不使用代理）".to_string(),
+        ProxyConfig::Socks5 {
+            host,
+            port,
+            username,
+            remote_dns,
+            ..
+        } => format!(
+            "SOCKS5 {}{}:{}{}",
+            if username.is_some() { "（带认证） " } else { "" },
+            host,
+            port,
+            if *remote_dns { " · 远程 DNS" } else { "" }
+        ),
+        ProxyConfig::HttpConnect {
+            host,
+            port,
+            username,
+            tls,
+            tls_verify,
+            ..
+        } => format!(
+            "{} {}{}:{}{}",
+            if *tls { "HTTPS 代理" } else { "HTTP 代理" },
+            if username.is_some() { "（带认证） " } else { "" },
+            host,
+            port,
+            if *tls_verify { "" } else { " · 跳过证书校验" }
+        ),
+    }
+}
+
+/// Serializes an enum the same way `EngineEvent` does (variant name, e.g. `Running`).
+fn enum_wire<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn parse_proxy_choice(raw: &str) -> Result<ProxyConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("direct") {
+        return Ok(ProxyConfig::Direct);
+    }
+    ProxyConfig::from_url(trimmed)
+        .map_err(|e| map_err("代理地址无效（支持 direct、socks5://、socks5h://、http://、https://）", e))
+}
+
 #[derive(Default)]
 struct PendingAuth {
     code_token: Option<CodeToken>,
@@ -267,6 +416,9 @@ pub struct DesktopState {
     bridge: StdMutex<Option<CancelToken>>,
     jobs: Arc<StdMutex<HashMap<String, JobRecord>>>,
     job_seq: AtomicU64,
+    env_proxy: ProxyConfig,
+    settings_path: PathBuf,
+    saved_proxy: StdMutex<Option<String>>,
 }
 
 fn map_err(context: &str, err: impl std::fmt::Display) -> String {
@@ -288,6 +440,9 @@ impl DesktopState {
                 bridge: StdMutex::new(None),
                 jobs: Arc::new(StdMutex::new(HashMap::new())),
                 job_seq: AtomicU64::new(0),
+                env_proxy: ProxyConfig::Direct,
+                settings_path: PathBuf::new(),
+                saved_proxy: StdMutex::new(None),
             },
         }
     }
@@ -302,6 +457,23 @@ impl DesktopState {
             .map_err(|e| map_err("配置校验失败", e))?;
 
         let data_dir = app.data_dir.clone();
+        let env_proxy = app.proxy.clone();
+        let settings_path = data_dir.join("desktop.json");
+        let loaded_settings = load_gui_settings(&settings_path);
+        let mut saved_proxy: Option<String> = None;
+        if let Some(raw) = loaded_settings.proxy.as_deref() {
+            match parse_proxy_choice(raw) {
+                Ok(parsed) => {
+                    app.proxy = parsed;
+                    saved_proxy = Some(if raw.trim().eq_ignore_ascii_case("direct") {
+                        "direct".to_string()
+                    } else {
+                        raw.trim().to_string()
+                    });
+                }
+                Err(err) => eprintln!("ignoring invalid saved proxy setting: {err}"),
+            }
+        }
         let base_profile = app.app_profile.clone();
         let ntp = app.ntp_server.clone();
         let cfg = EngineConfig::from_app_config(app)
@@ -354,6 +526,9 @@ impl DesktopState {
             bridge: StdMutex::new(None),
             jobs: Arc::new(StdMutex::new(HashMap::new())),
             job_seq: AtomicU64::new(0),
+            env_proxy,
+            settings_path,
+            saved_proxy: StdMutex::new(saved_proxy),
         })
     }
 
@@ -833,6 +1008,285 @@ impl DesktopState {
             }
             None => Err("下载任务不存在或已结束".to_string()),
         }
+    }
+
+    /// Unfinished tasks plus recent history for the queue view.
+    pub async fn list_transfers(&self) -> Result<TransfersPayload, String> {
+        self.ensure_ready()?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        let storage = inner.engine.storage();
+        let namespace = &inner.namespace;
+        let tasks = storage
+            .list_unfinished_tasks(Some(namespace))
+            .await
+            .map_err(|e| map_err("读取任务队列失败", e))?;
+        let history = storage
+            .query_history(namespace, 200)
+            .await
+            .map_err(|e| map_err("读取历史记录失败", e))?;
+        Ok(TransfersPayload {
+            namespace: namespace.to_string(),
+            tasks: tasks
+                .into_iter()
+                .map(|task| TaskDto {
+                    id: task.id.to_string(),
+                    namespace: task.namespace.to_string(),
+                    kind: enum_wire(&task.kind),
+                    state: enum_wire(&task.state),
+                    destination: task.destination.map(|p| p.display().to_string()),
+                    total_bytes: task.media.as_ref().and_then(|m| m.size).unwrap_or(0),
+                    bytes_done: task.bitmap.completed_bytes(),
+                    file_name: task.media.as_ref().and_then(|m| m.file_name.clone()),
+                    created_at_ms: task.created_at_ms,
+                    updated_at_ms: task.updated_at_ms,
+                    attempt: task.attempt,
+                    last_error: task.last_error,
+                    rate_limit_until_ms: task.rate_limit_until_ms,
+                })
+                .collect(),
+            history: history
+                .into_iter()
+                .map(|entry| HistoryDto {
+                    id: entry.id,
+                    task_id: entry.task_id.to_string(),
+                    kind: enum_wire(&entry.kind),
+                    final_state: enum_wire(&entry.final_state),
+                    destination: entry.destination.map(|p| p.display().to_string()),
+                    total_bytes: entry.total_bytes,
+                    duration_ms: entry.duration_ms,
+                    completed_at_ms: entry.completed_at_ms,
+                    error_summary: entry.error_summary,
+                })
+                .collect(),
+        })
+    }
+
+    fn parse_task_id(task_id: &str) -> Result<TransferId, String> {
+        task_id
+            .trim()
+            .parse::<TransferId>()
+            .map_err(|_| "任务 ID 无效".to_string())
+    }
+
+    pub async fn pause_transfer(&self, task_id: String) -> Result<(), String> {
+        self.ensure_ready()?;
+        let id = Self::parse_task_id(&task_id)?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        inner
+            .engine
+            .pause_task(id)
+            .await
+            .map_err(|e| map_err("暂停任务失败", e))
+    }
+
+    pub async fn cancel_transfer(&self, task_id: String) -> Result<(), String> {
+        self.ensure_ready()?;
+        let id = Self::parse_task_id(&task_id)?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        inner
+            .engine
+            .cancel_task(id)
+            .await
+            .map_err(|e| map_err("取消任务失败", e))
+    }
+
+    /// Re-dispatches a paused/failed/queued download in the background using its stored media.
+    pub async fn resume_transfer(&self, task_id: String) -> Result<ResumeTransferDto, String> {
+        self.ensure_ready()?;
+        let id = Self::parse_task_id(&task_id)?;
+        let (engine, request) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            let task = inner
+                .engine
+                .get_task(id)
+                .await
+                .map_err(|e| map_err("读取任务失败", e))?
+                .ok_or("任务不存在")?;
+            if task.kind != TransferKind::Download {
+                return Err("只有下载任务可以在桌面端恢复；上传/转发请重新运行原来的命令".to_string());
+            }
+            if !matches!(
+                task.state,
+                TransferState::Paused | TransferState::Failed | TransferState::Queued
+            ) {
+                return Err(format!(
+                    "任务当前状态（{}）不能恢复",
+                    enum_wire(&task.state)
+                ));
+            }
+            let (Some(media), Some(dest)) = (task.media.clone(), task.destination.clone()) else {
+                return Err("任务缺少媒体信息或目标路径，无法恢复".to_string());
+            };
+            let base_dir = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf();
+            let relative_path = dest
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("download.bin"));
+            let request = KernelDownloadRequest {
+                task_id: Some(task.id),
+                namespace: task.namespace,
+                media,
+                base_dir,
+                relative_path,
+                create_base_dir: true,
+                overwrite: false,
+                restart: false,
+                pause_on_cancel: true,
+                takeout: None,
+            };
+            (Arc::clone(&inner.engine), request)
+        };
+        let cancel = engine.cancel_token();
+        let app = self.app.get().cloned();
+        let task_id_owned = task_id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = engine.resume_download(request, cancel).await
+                && !err.is_canceled()
+                && !matches!(err, EngineError::InvalidState(id2, TransferState::Canceled) if id2 == id)
+            {
+                if let Some(app) = app {
+                    let _ = app.emit(
+                        "transfer://notice",
+                        TransferNotice {
+                            task_id: task_id_owned.clone(),
+                            message: format!("恢复下载失败：{err}"),
+                        },
+                    );
+                }
+            }
+        });
+        Ok(ResumeTransferDto { task_id })
+    }
+
+    pub async fn get_network_settings(&self) -> Result<NetworkSettingsDto, String> {
+        self.ensure_ready()?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        Ok(self.network_settings_dto(inner))
+    }
+
+    fn network_settings_dto(&self, inner: &Inner) -> NetworkSettingsDto {
+        let app = &inner.engine.config().app;
+        let saved = self
+            .saved_proxy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (mode, url) = match saved {
+            None => ("auto".to_string(), String::new()),
+            Some(raw) if raw.eq_ignore_ascii_case("direct") => ("direct".to_string(), String::new()),
+            Some(raw) => ("manual".to_string(), raw),
+        };
+        NetworkSettingsDto {
+            mode,
+            url,
+            effective: describe_proxy(&app.proxy),
+            env_proxy: describe_proxy(&self.env_proxy),
+            data_dir: self.data_dir.display().to_string(),
+            namespace: inner.namespace.to_string(),
+            version: self.version.clone(),
+            threads: app.threads,
+            limit: app.limit,
+            pool_size: app.pool_size,
+            part_size: app.part_size,
+        }
+    }
+
+    /// Applies a proxy choice and rebuilds the engine connections with it.
+    ///
+    /// `input` empty = follow `TDLN_PROXY` from the launch environment, `direct` = no proxy,
+    /// otherwise a proxy URL (`socks5://`, `socks5h://`, `http://`, `https://`). The choice
+    /// is persisted in `<data_dir>/desktop.json`.
+    pub async fn set_network_proxy(&self, input: String) -> Result<NetworkSettingsDto, String> {
+        self.ensure_ready()?;
+        let trimmed = input.trim();
+        let (new_saved, target_proxy) = if trimmed.is_empty() {
+            (None, self.env_proxy.clone())
+        } else {
+            let parsed = parse_proxy_choice(trimmed)?;
+            let saved = if matches!(parsed, ProxyConfig::Direct) {
+                "direct".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            (Some(saved), parsed)
+        };
+        let mut guard = self.inner.lock().await;
+        let inner = guard.as_mut().ok_or("引擎未初始化")?;
+        let previous_saved = self
+            .saved_proxy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let previous_proxy = inner.engine.config().app.proxy.clone();
+
+        save_gui_settings(
+            &self.settings_path,
+            &GuiSettings {
+                proxy: new_saved.clone(),
+            },
+        )?;
+        if let Err(err) = self.rebuild_engine_with_proxy(inner, target_proxy).await {
+            // Roll back both the persisted choice and the running connections.
+            let _ = save_gui_settings(
+                &self.settings_path,
+                &GuiSettings {
+                    proxy: previous_saved.clone(),
+                },
+            );
+            let _ = self.rebuild_engine_with_proxy(inner, previous_proxy).await;
+            return Err(err);
+        }
+        *self.saved_proxy.lock().unwrap_or_else(|p| p.into_inner()) = new_saved;
+        Ok(self.network_settings_dto(inner))
+    }
+
+    async fn rebuild_engine_with_proxy(
+        &self,
+        inner: &mut Inner,
+        proxy: ProxyConfig,
+    ) -> Result<(), String> {
+        let ns = inner.namespace.clone();
+        let mut cfg = inner.engine.config().clone();
+        cfg.app.proxy = proxy;
+        cfg.app.namespace = ns.clone();
+        let secrets = inner
+            .engine
+            .secrets()
+            .for_namespace(inner.engine.storage(), &ns)
+            .await
+            .map_err(|e| map_err("打开凭据存储失败", e))?;
+        let storage = inner.engine.storage().clone();
+        let cancel = CancelToken::new();
+        let (engine, backend) = EngineHandle::open_for_namespace(
+            cfg,
+            storage,
+            secrets,
+            OpenNamespaceOptions {
+                require_auth: false,
+                fallback_without_ntp: true,
+            },
+            &cancel,
+        )
+        .await
+        .map_err(|e| map_err("应用代理并重建引擎连接失败", e))?;
+        let old_engine = std::mem::replace(&mut inner.engine, Arc::new(engine));
+        let old_backend = std::mem::replace(&mut inner.backend, backend);
+        inner.pending = PendingAuth::default();
+        self.restart_bridge(&inner.engine);
+        old_backend.shutdown().await;
+        if let Ok(handle) = Arc::try_unwrap(old_engine) {
+            let _ = handle.shutdown().await;
+        }
+        Ok(())
     }
 }
 
