@@ -38,6 +38,15 @@ export const IconTransfers = (p: IconProps) => (
   </svg>
 );
 
+export const IconQueue = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M8 6h12M8 12h12M8 18h12" />
+    <circle cx="4" cy="6" r="0.9" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="12" r="0.9" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="18" r="0.9" fill="currentColor" stroke="none" />
+  </svg>
+);
+
 export const IconSettings = (p: IconProps) => (
   <svg {...base(p)}>
     <circle cx="12" cy="12" r="3" />

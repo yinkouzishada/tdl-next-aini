@@ -90,6 +90,29 @@ export function baseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+export function transferKindLabel(kind: string): string {
+  switch (kind) {
+    case "Download":
+      return "下载";
+    case "Upload":
+      return "上传";
+    case "Forward":
+      return "转发";
+    default:
+      return kind || "任务";
+  }
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  return `${minutes} 分 ${rest} 秒`;
+}
+
 export function transferStateLabel(state: string): string {
   switch (state) {
     case "Queued":
