@@ -1,0 +1,642 @@
+mod batch;
+pub(crate) mod rewrite;
+mod serve;
+pub(super) mod sources;
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use batch::run_download_batch;
+use tdl_core::{
+    CompiledTemplate, FileTemplateContext, MediaDescriptor, Namespace, SafePath, TemplateRenderer,
+    TransferId,
+};
+use tdl_protocol::PeerIdKind;
+
+use crate::CancelToken;
+use crate::engine::{EngineHandle, dest_collision_key};
+use crate::error::EngineError;
+use crate::scheduler::KernelDownloadResult;
+use crate::services::{ExtensionFilter, media_display_name};
+use crate::takeout::TakeoutLease;
+
+use rewrite::{RewriteIndex, compute_dl_task_id, existing_post_rewrite};
+pub use serve::ServeSession;
+pub(crate) use serve::prepare_serve_session;
+use sources::{DialogSourceSpec, collect_message_sources, fetch_dialog_message_groups};
+
+/// Headless options for `EngineHandle::submit_download`.
+#[derive(Debug, Clone)]
+pub struct DownloadOptions {
+    pub namespace: Namespace,
+    pub dir: PathBuf,
+    pub template: String,
+    pub sources: Vec<String>,
+    pub include_exts: Vec<String>,
+    pub exclude_exts: Vec<String>,
+    pub mime_filters: Vec<String>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub rewrite_ext: bool,
+    pub skip_same: bool,
+    pub desc: bool,
+    pub takeout: bool,
+    pub group: bool,
+    pub continue_resume: bool,
+    pub restart: bool,
+    pub overwrite: bool,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            namespace: Namespace::default(),
+            dir: PathBuf::from("downloads"),
+            template: String::new(),
+            sources: Vec::new(),
+            include_exts: Vec::new(),
+            exclude_exts: Vec::new(),
+            mime_filters: Vec::new(),
+            min_size: None,
+            max_size: None,
+            rewrite_ext: false,
+            skip_same: false,
+            desc: false,
+            takeout: false,
+            group: false,
+            continue_resume: false,
+            restart: false,
+            overwrite: false,
+        }
+    }
+}
+
+/// One planned download as `EngineHandle::preview_download` reports it, resolved without
+/// creating directories, touching transfer storage, or fetching media chunks.
+#[derive(Debug, serde::Serialize)]
+pub struct DownloadPreviewItem {
+    pub peer_id: i64,
+    pub message_id: i32,
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
+    pub destination: PathBuf,
+    pub total_bytes: Option<u64>,
+}
+
+/// Summary returned by `EngineHandle::submit_download`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadSummary {
+    pub takeout_warning: Option<&'static str>,
+    pub completed: Vec<KernelDownloadResult>,
+    pub skipped_existing: usize,
+    pub skipped_filtered: usize,
+    pub skipped_deleted: usize,
+    pub deleted_ids: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct CandidateItem {
+    peer_id: i64,
+    msg_id: i32,
+    media: MediaDescriptor,
+    rel_path: PathBuf,
+    final_path: PathBuf,
+    det_id: TransferId,
+}
+
+pub(crate) async fn submit_download(
+    engine: &EngineHandle,
+    opts: DownloadOptions,
+    cancel: CancelToken,
+    preview: Option<&mut Vec<DownloadPreviewItem>>,
+) -> Result<DownloadSummary, EngineError> {
+    if opts.sources.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "no urls or files provided".to_string(),
+        ));
+    }
+    if preview.is_some() && opts.takeout {
+        return Err(EngineError::InvalidInput(
+            "--takeout cannot be combined with --dry-run".to_string(),
+        ));
+    }
+    let extensions = ExtensionFilter::new(&opts.include_exts, &opts.exclude_exts)?;
+    if opts.continue_resume && opts.restart {
+        return Err(EngineError::InvalidInput(
+            "conflicting flags: --continue and --restart cannot be used together".to_string(),
+        ));
+    }
+    if let (Some(min), Some(max)) = (opts.min_size, opts.max_size)
+        && min > max
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "min_size ({min}) cannot exceed max_size ({max})"
+        )));
+    }
+
+    let template_str = if opts.template.trim().is_empty() {
+        &engine.config().app.dl_template
+    } else {
+        &opts.template
+    };
+    let compiled_template = TemplateRenderer::compile(template_str)?;
+
+    let (dialog_specs, initial_failed) =
+        collect_message_sources(engine, &opts.sources, true, true, "downloaded", &cancel).await?;
+    if dialog_specs.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "you must specify at least one message".to_string(),
+        ));
+    }
+
+    let takeout_lease = engine
+        .acquire_optional_takeout(opts.takeout, &cancel)
+        .await?
+        .map(Arc::new);
+    let plan_ctx = DownloadPlanCtx {
+        opts: &opts,
+        extensions,
+        mime_filters: opts
+            .mime_filters
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        compiled_template: &compiled_template,
+    };
+
+    let mut res = execute_download_plan(
+        engine,
+        &plan_ctx,
+        dialog_specs,
+        initial_failed,
+        takeout_lease.clone(),
+        &cancel,
+        preview,
+    )
+    .await;
+
+    if let Some(arc_lease) = takeout_lease
+        && let Ok(lease) = Arc::try_unwrap(arc_lease)
+    {
+        let success = res.as_ref().is_ok_and(|s| s.failed.is_empty());
+        let warning = lease.finish_with_notice(success, engine.bus()).await;
+        if let Ok(summary) = &mut res {
+            summary.takeout_warning = warning;
+        }
+    }
+
+    res
+}
+
+struct DownloadPlanCtx<'a> {
+    opts: &'a DownloadOptions,
+    extensions: ExtensionFilter,
+    mime_filters: Vec<String>,
+    compiled_template: &'a CompiledTemplate,
+}
+
+impl DownloadPlanCtx<'_> {
+    fn matches_media(&self, display_name: &str, mime_str: &str, size_opt: Option<u64>) -> bool {
+        self.extensions.matches(display_name)
+            && (self.mime_filters.is_empty()
+                || self.mime_filters.iter().any(|p| {
+                    mime_str
+                        .get(..p.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(p))
+                }))
+            && self
+                .opts
+                .min_size
+                .is_none_or(|min_sz| size_opt.is_some_and(|s| s >= min_sz))
+            && self
+                .opts
+                .max_size
+                .is_none_or(|max_sz| size_opt.is_some_and(|s| s <= max_sz))
+    }
+}
+
+fn record_failure(
+    summary: &mut DownloadSummary,
+    first_err: &mut Option<EngineError>,
+    key: String,
+    err: EngineError,
+) {
+    summary.failed.push((key, err.to_string()));
+    if first_err.is_none() {
+        *first_err = Some(err);
+    }
+}
+
+async fn execute_download_plan(
+    engine: &EngineHandle,
+    plan_ctx: &DownloadPlanCtx<'_>,
+    dialog_specs: Vec<DialogSourceSpec>,
+    initial_failed: Vec<(String, String)>,
+    takeout_lease: Option<Arc<TakeoutLease>>,
+    cancel: &CancelToken,
+    preview: Option<&mut Vec<DownloadPreviewItem>>,
+) -> Result<DownloadSummary, EngineError> {
+    let mut summary = DownloadSummary {
+        failed: initial_failed,
+        ..DownloadSummary::default()
+    };
+
+    let candidates = collect_download_candidates(
+        engine,
+        plan_ctx,
+        dialog_specs,
+        takeout_lease.as_deref().map(TakeoutLease::id),
+        &mut summary,
+        cancel,
+        preview.is_some(),
+    )
+    .await?;
+
+    // Dry-run previews stop after destination resolution: no retry keys, task rows,
+    // restart bookkeeping, or downloads — destinations and conflicts are advisory only.
+    // The existence checks touch the filesystem, so they run off the async executor.
+    if let Some(items) = preview {
+        let overwrite = plan_ctx.opts.overwrite;
+        let cancel = cancel.clone();
+        let (planned, summary) = tokio::task::spawn_blocking(move || {
+            let (planned, _) = candidates.plan(!overwrite, &mut summary, &cancel)?;
+            Ok::<_, EngineError>((planned, summary))
+        })
+        .await
+        .map_err(|e| EngineError::Io(format!("preview task panicked: {e}")))??;
+        *items = planned
+            .into_iter()
+            .map(|item| DownloadPreviewItem {
+                peer_id: item.peer_id,
+                message_id: item.msg_id,
+                destination: item.final_path,
+                total_bytes: item.media.size,
+            })
+            .collect();
+        return Ok(summary);
+    }
+
+    // A sniffed rewrite must also respect the files kept by --skip-same.
+    let rewrite = plan_ctx
+        .opts
+        .rewrite_ext
+        .then(|| Arc::new(std::sync::Mutex::new(candidates.skipped.clone())));
+    let (planned, mut first_err) = candidates.plan(false, &mut summary, cancel)?;
+
+    super::emit_deleted_messages_notice(engine, summary.skipped_deleted, &summary.deleted_ids);
+
+    run_download_batch(
+        engine,
+        plan_ctx.opts,
+        (planned, rewrite),
+        takeout_lease,
+        &mut summary,
+        &mut first_err,
+        cancel,
+    )
+    .await?;
+
+    if summary.completed.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
+    }
+
+    Ok(summary)
+}
+
+/// Batch candidates plus every existing file counted as skipped by `--skip-same`, so a
+/// later item in the same batch can never plan or rewrite onto an already-skipped target.
+#[derive(Default)]
+struct DownloadCandidates {
+    items: Vec<CandidateItem>,
+    skipped: BTreeSet<PathBuf>,
+}
+
+impl DownloadCandidates {
+    /// Both preview and execution reserve destinations in the same order.
+    /// Only previews check existence here. Execution checks again under the item lock.
+    fn plan(
+        self,
+        check_existing: bool,
+        summary: &mut DownloadSummary,
+        cancel: &CancelToken,
+    ) -> Result<(Vec<CandidateItem>, Option<EngineError>), EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let mut seen = self.skipped;
+        let mut first_err = None;
+        let mut planned = Vec::with_capacity(self.items.len());
+        for item in self.items {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Canceled);
+            }
+            let path = &item.final_path;
+            let err = match check_unique_destination(&mut seen, path) {
+                Err(err) => err,
+                Ok(()) if check_existing && path.try_exists()? => destination_exists_error(path),
+                Ok(()) => {
+                    planned.push(item);
+                    continue;
+                }
+            };
+            record_failure(
+                summary,
+                &mut first_err,
+                format!("{}/{}", item.peer_id, item.msg_id),
+                err,
+            );
+        }
+        Ok((planned, first_err))
+    }
+}
+
+struct PendingDownload {
+    msg_id: i32,
+    media_desc: MediaDescriptor,
+    rel_path: PathBuf,
+}
+
+impl PendingDownload {
+    fn resolve(&self, base_dir: &Path, preview: bool) -> Result<PathBuf, EngineError> {
+        if preview {
+            Ok(SafePath::preview_contained(base_dir, &self.rel_path)?)
+        } else {
+            Ok(
+                SafePath::resolve_contained_or_create_base(base_dir, &self.rel_path)?
+                    .as_path()
+                    .to_owned(),
+            )
+        }
+    }
+
+    fn into_candidate(
+        self,
+        ns: &Namespace,
+        peer: &tdl_protocol::PeerRefData,
+        final_path: PathBuf,
+    ) -> CandidateItem {
+        CandidateItem {
+            peer_id: peer.id,
+            msg_id: self.msg_id,
+            media: self.media_desc,
+            rel_path: self.rel_path,
+            det_id: compute_dl_task_id(ns, peer, self.msg_id, &final_path),
+            final_path,
+        }
+    }
+}
+
+fn filter_messages(
+    plan_ctx: &DownloadPlanCtx<'_>,
+    spec: &DialogSourceSpec,
+    fetched: sources::FetchedDialogGroups,
+    summary: &mut DownloadSummary,
+    now_secs: i64,
+) -> Result<Vec<PendingDownload>, EngineError> {
+    summary.skipped_deleted += fetched.deleted_ids.len();
+    summary.deleted_ids.extend(fetched.deleted_ids);
+
+    let mut pending = Vec::new();
+    for m in fetched.groups.into_iter().flatten() {
+        let Some(media) = m.media.as_ref() else {
+            summary.skipped_filtered += 1;
+            continue;
+        };
+        let display_name = media_display_name(&m);
+        let mime_str = media
+            .mime_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        let size_opt = media.size;
+        if !plan_ctx.matches_media(&display_name, mime_str, size_opt) {
+            summary.skipped_filtered += 1;
+            continue;
+        }
+
+        let ctx = FileTemplateContext::from_raw(
+            spec.peer.id,
+            m.id,
+            i64::from(m.date),
+            &display_name,
+            &m.text,
+            size_opt.unwrap_or(0),
+            now_secs,
+        );
+        let rel_path = PathBuf::from(plan_ctx.compiled_template.render(&ctx));
+        pending.push(PendingDownload {
+            msg_id: m.id,
+            media_desc: MediaDescriptor::try_from(m)?,
+            rel_path,
+        });
+    }
+    Ok(pending)
+}
+
+async fn collect_download_candidates(
+    engine: &EngineHandle,
+    plan_ctx: &DownloadPlanCtx<'_>,
+    dialog_specs: Vec<DialogSourceSpec>,
+    takeout_id: Option<tdl_protocol::TakeoutSessionId>,
+    summary: &mut DownloadSummary,
+    cancel: &CancelToken,
+    preview: bool,
+) -> Result<DownloadCandidates, EngineError> {
+    let opts = plan_ctx.opts;
+    let mut seen_messages: HashSet<(PeerIdKind, i64, i32)> = HashSet::new();
+    let mut candidates = DownloadCandidates::default();
+    let mut dir_index = RewriteIndex::default();
+    let now_secs = tdl_core::now_unix_ms() / 1000;
+
+    for spec in dialog_specs {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+
+        let fetched = fetch_dialog_message_groups(
+            engine,
+            &spec,
+            opts.desc,
+            opts.group,
+            takeout_id,
+            &mut seen_messages,
+            cancel,
+        )
+        .await?;
+        let pending = filter_messages(plan_ctx, &spec, fetched, summary, now_secs)?;
+
+        if pending.is_empty() {
+            continue;
+        }
+
+        let base_dir = opts.dir.clone();
+        let namespace = opts.namespace.clone();
+        let peer = spec.peer;
+        let skip_same = opts.skip_same;
+        let rewrite_ext = opts.rewrite_ext;
+        let token = cancel.clone();
+        let skipped_existing;
+        (candidates, dir_index, skipped_existing) =
+            tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
+                let mut skipped = 0;
+                for item in pending {
+                    if token.is_cancelled() {
+                        return Err(EngineError::Canceled);
+                    }
+                    let final_path = item.resolve(&base_dir, preview)?;
+                    if skip_same
+                        && let Some(existing) = existing_post_rewrite(
+                            &final_path,
+                            item.media_desc.mime_type.as_deref(),
+                            item.media_desc.size,
+                            rewrite_ext,
+                            &mut dir_index,
+                        )
+                    {
+                        candidates
+                            .skipped
+                            .insert(dest_collision_key(&existing).into_path());
+                        skipped += 1;
+                    } else {
+                        candidates
+                            .items
+                            .push(item.into_candidate(&namespace, &peer, final_path));
+                    }
+                }
+                Ok((candidates, dir_index, skipped))
+            })
+            .await
+            .map_err(|e| {
+                EngineError::Io(format!("resolve candidate paths task panicked: {e}"))
+            })??;
+        summary.skipped_existing += skipped_existing;
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+    }
+
+    // Dialogs are fetched separately. Order the combined plan before
+    // resolving destination conflicts so previews and execution agree.
+    if opts.desc {
+        candidates
+            .items
+            .sort_by_key(|item| std::cmp::Reverse(item.msg_id));
+    }
+    Ok(candidates)
+}
+
+/// Destinations claimed by one `submit_download` batch, consulted under `--rewrite-ext` so a
+/// rewritten name cannot collide with another item's final or rewritten target.
+pub(crate) type BatchDestinations = Arc<std::sync::Mutex<BTreeSet<PathBuf>>>;
+
+pub(crate) fn check_unique_destination(
+    seen: &mut BTreeSet<PathBuf>,
+    path: &Path,
+) -> Result<(), EngineError> {
+    let key = dest_collision_key(path).into_path();
+    // Paths sort by component. All descendants follow their parent together,
+    // and no two previously accepted files can be ancestors of each other.
+    let next = seen.range::<PathBuf, _>(&key..).next();
+    if next == Some(&key) {
+        return Err(duplicate_destination_error(path));
+    }
+    if next.is_some_and(|other| other.starts_with(&key))
+        || seen
+            .range::<PathBuf, _>(..&key)
+            .next_back()
+            .is_some_and(|other| key.starts_with(other))
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "destination '{}' creates a file/directory conflict in the download batch",
+            path.display()
+        )));
+    }
+    seen.insert(key);
+    Ok(())
+}
+
+fn duplicate_destination_error(path: &Path) -> EngineError {
+    EngineError::InvalidInput(format!(
+        "duplicate destination '{}' in download batch; include '{{{{ .MessageID }}}}' in template",
+        path.display()
+    ))
+}
+
+fn destination_exists_error(path: &Path) -> EngineError {
+    EngineError::InvalidInput(format!(
+        "destination '{}' already exists; pass --skip-same to skip matching files or \
+         --overwrite to replace it",
+        path.display()
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn batch_destinations_reject_ancestors_and_descendants_in_any_order() {
+    let mut names = [
+        "report",
+        "report-old",
+        "report.png",
+        "report/a/b",
+        "report/a",
+        "report/a/c",
+        "report/ab",
+        "report/a/b",
+        "Report/A",
+        "résumé",
+        "re\u{301}sume\u{301}/a",
+    ];
+    for _ in 0..names.len() {
+        let mut seen = BTreeSet::new();
+        let mut accepted = Vec::<PathBuf>::new();
+        for name in names {
+            let path = Path::new(name);
+            let key = dest_collision_key(path).into_path();
+            let conflict = accepted
+                .iter()
+                .any(|p| p.starts_with(&key) || key.starts_with(p));
+            assert_eq!(
+                check_unique_destination(&mut seen, path).is_err(),
+                conflict,
+                "{name} after {accepted:?}"
+            );
+            if !conflict {
+                accepted.push(key);
+            }
+        }
+        assert_eq!(seen.len(), accepted.len());
+        names.rotate_left(1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn size_filters_require_a_known_size_and_include_the_boundary() {
+    let template = TemplateRenderer::compile("file.bin").expect("literal template");
+    for (min_size, max_size) in [
+        (None, None),
+        (Some(8), None),
+        (None, Some(8)),
+        (Some(8), Some(8)),
+    ] {
+        let opts = DownloadOptions {
+            min_size,
+            max_size,
+            ..Default::default()
+        };
+        let ctx = DownloadPlanCtx {
+            opts: &opts,
+            extensions: ExtensionFilter::All,
+            mime_filters: Vec::new(),
+            compiled_template: &template,
+        };
+        let matches = |size| ctx.matches_media("file.bin", "application/octet-stream", size);
+        assert_eq!(matches(None), min_size.is_none() && max_size.is_none());
+        assert!(matches(Some(8)));
+        assert_eq!(matches(Some(7)), min_size.is_none());
+        assert_eq!(matches(Some(9)), max_size.is_none());
+    }
+}

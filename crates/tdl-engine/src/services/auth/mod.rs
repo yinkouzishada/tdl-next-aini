@@ -1,0 +1,324 @@
+mod tdata;
+
+pub(crate) use tdata::import_tdata;
+pub use tdata::inspect_tdata;
+
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tdl_core::{AppProfile, Namespace};
+use tdl_protocol::{
+    AuthOutcome, CodeToken, PasswordChallenge, ProtocolError, ProxyConfig, QrLoginStep,
+    SessionSnapshot,
+};
+use zeroize::Zeroizing;
+
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+
+/// Opaque 2FA SRP password challenge returned when `SESSION_PASSWORD_NEEDED` occurs.
+#[derive(Debug, Clone)]
+pub struct TwoFactorChallenge {
+    pub hint: Option<String>,
+    pub(crate) challenge: PasswordChallenge,
+}
+
+/// Persisted session metadata returned upon successful authentication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSessionInfo {
+    pub namespace: Namespace,
+    pub user_id: i64,
+    pub username: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub is_bot: bool,
+    pub home_dc: i32,
+}
+
+/// Outcome of `login_code_complete`.
+#[derive(Debug, Clone)]
+pub enum LoginStepOutcome {
+    Success(AuthSessionInfo),
+    PasswordRequired(TwoFactorChallenge),
+}
+
+/// Outcome of `login_qr_start` / `login_qr_step`.
+#[derive(Clone)]
+pub enum QrStepOutcome {
+    Token {
+        login_url: Zeroizing<String>,
+        expires_unix: i32,
+    },
+    PasswordRequired(TwoFactorChallenge),
+    Success(AuthSessionInfo),
+}
+
+impl fmt::Debug for QrStepOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token { expires_unix, .. } => f
+                .debug_struct("QrStepOutcome::Token")
+                .field("login_url", &"[REDACTED]")
+                .field("expires_unix", expires_unix)
+                .finish(),
+            Self::PasswordRequired(ch) => f
+                .debug_tuple("QrStepOutcome::PasswordRequired")
+                .field(ch)
+                .finish(),
+            Self::Success(info) => f.debug_tuple("QrStepOutcome::Success").field(info).finish(),
+        }
+    }
+}
+
+/// Non-secret summary of a decrypted account inside Telegram Desktop `tdata`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdataAccountSummary {
+    pub index: u32,
+    pub user_id: u64,
+    pub main_dc: i32,
+    pub file_key: String,
+}
+
+/// Inspection result from `inspect_tdata` for interactive account picking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdataInspection {
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
+    pub tdata_dir: PathBuf,
+    pub accounts: Vec<TdataAccountSummary>,
+}
+
+/// Selector for choosing an account during `import_tdata_account`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TdataAccountSelector {
+    SingleOrFirst,
+    ByIndex(u32),
+    ByUserId(i64),
+}
+
+/// Options for importing a Telegram Desktop `tdata` session.
+#[derive(Clone, Default)]
+pub struct TdataImportOptions {
+    pub desktop_path: Option<PathBuf>,
+    pub passcode: Zeroizing<String>,
+    pub account_index: Option<u32>,
+    pub user_id: Option<i64>,
+    pub logout_desktop: bool,
+}
+
+impl std::fmt::Debug for TdataImportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TdataImportOptions")
+            .field("desktop_path", &self.desktop_path)
+            .field("has_passcode", &(!self.passcode.is_empty()))
+            .field("account_index", &self.account_index)
+            .field("user_id", &self.user_id)
+            .field("logout_desktop", &self.logout_desktop)
+            .finish()
+    }
+}
+
+/// Result of importing a Telegram Desktop `tdata` account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdataImportOutcome {
+    #[serde(serialize_with = "crate::services::serialize_path_display")]
+    pub tdata_dir: PathBuf,
+    pub account_index: u32,
+    pub file_key: String,
+    pub desktop_logged_out: bool,
+    pub session: AuthSessionInfo,
+}
+
+pub(crate) async fn ensure_namespace_not_signed_in(
+    engine: &EngineHandle,
+) -> Result<(), EngineError> {
+    engine
+        .storage()
+        .ensure_login_available(engine.secrets(), &engine.config().app.namespace)
+        .await
+        .map_err(EngineError::from)
+}
+
+pub(crate) async fn login_code_start(
+    engine: &EngineHandle,
+    phone: &str,
+) -> Result<CodeToken, EngineError> {
+    let trimmed = phone.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "phone number must not be empty".to_string(),
+        ));
+    }
+    ensure_namespace_not_signed_in(engine).await?;
+    let api_hash = engine.config().app.app_profile.api_hash();
+    Ok(engine
+        .backend()
+        .request_login_code(trimmed, api_hash)
+        .await?)
+}
+
+async fn fetch_two_factor_challenge(
+    engine: &EngineHandle,
+) -> Result<TwoFactorChallenge, EngineError> {
+    let challenge = engine.backend().password_challenge().await?;
+    Ok(TwoFactorChallenge {
+        hint: challenge.hint.clone(),
+        challenge,
+    })
+}
+
+pub(crate) async fn login_code_complete(
+    engine: &EngineHandle,
+    token: &CodeToken,
+    code: &str,
+) -> Result<LoginStepOutcome, EngineError> {
+    let trimmed_code = code.trim();
+    if trimmed_code.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "login code must not be empty".to_string(),
+        ));
+    }
+    match engine.backend().sign_in_code(token, trimmed_code).await {
+        Ok(outcome) => {
+            let info = persist_auth_session(engine, outcome).await?;
+            Ok(LoginStepOutcome::Success(info))
+        }
+        Err(ProtocolError::PasswordRequired) => Ok(LoginStepOutcome::PasswordRequired(
+            fetch_two_factor_challenge(engine).await?,
+        )),
+        Err(err) => Err(EngineError::from(err)),
+    }
+}
+
+pub(crate) async fn login_password(
+    engine: &EngineHandle,
+    challenge: &TwoFactorChallenge,
+    password: &[u8],
+) -> Result<AuthSessionInfo, EngineError> {
+    let outcome = engine
+        .backend()
+        .check_password(&challenge.challenge, password)
+        .await?;
+    persist_auth_session(engine, outcome).await
+}
+
+pub(crate) async fn login_qr_step(
+    engine: &EngineHandle,
+    except_ids: &[i64],
+) -> Result<QrStepOutcome, EngineError> {
+    ensure_namespace_not_signed_in(engine).await?;
+    let api_hash = engine.config().app.app_profile.api_hash();
+    let mut step = match engine
+        .backend()
+        .export_login_token(api_hash, except_ids)
+        .await
+    {
+        Ok(s) => s,
+        Err(ProtocolError::PasswordRequired) => {
+            return Ok(QrStepOutcome::PasswordRequired(
+                fetch_two_factor_challenge(engine).await?,
+            ));
+        }
+        Err(err) => return Err(EngineError::from(err)),
+    };
+
+    const MAX_QR_MIGRATION_HOPS: usize = 2;
+    for hop in 0..=MAX_QR_MIGRATION_HOPS {
+        match step {
+            QrLoginStep::Token {
+                login_url,
+                expires_unix,
+            } => {
+                return Ok(QrStepOutcome::Token {
+                    login_url,
+                    expires_unix,
+                });
+            }
+            QrLoginStep::Success(outcome) => {
+                let info = persist_auth_session(engine, outcome).await?;
+                return Ok(QrStepOutcome::Success(info));
+            }
+            QrLoginStep::MigrateTo { dc_id, token } => {
+                if hop == MAX_QR_MIGRATION_HOPS {
+                    break;
+                }
+                step = match engine.backend().import_login_token(dc_id, &token).await {
+                    Ok(next) => next,
+                    Err(ProtocolError::PasswordRequired) => {
+                        return Ok(QrStepOutcome::PasswordRequired(
+                            fetch_two_factor_challenge(engine).await?,
+                        ));
+                    }
+                    Err(err) => return Err(EngineError::from(err)),
+                };
+            }
+        }
+    }
+
+    Err(EngineError::Protocol(
+        "QR login exceeded maximum DC migration hops".to_string(),
+    ))
+}
+
+async fn persist_auth_session(
+    engine: &EngineHandle,
+    mut outcome: AuthOutcome,
+) -> Result<AuthSessionInfo, EngineError> {
+    if let Ok(Some(u)) = engine.backend().get_self_user().await {
+        outcome.user_id = u.id;
+        outcome.username = u.username;
+        outcome.first_name = u.first_name;
+        outcome.last_name = u.last_name;
+        outcome.is_bot = u.is_bot;
+    }
+
+    let snapshot = engine.backend().snapshot_session().await?;
+    let ns = &engine.config().app.namespace;
+    let profile = &engine.config().app.app_profile;
+    let now_ms = tdl_core::now_unix_ms();
+
+    let _login = engine.begin_login_commit().await;
+    let revision =
+        persist_snapshot_and_profile(engine, profile, &snapshot, outcome.clone(), now_ms).await?;
+    engine.bind_session(Some(outcome.user_id), revision);
+    Ok(AuthSessionInfo {
+        namespace: ns.clone(),
+        user_id: outcome.user_id,
+        username: outcome.username,
+        first_name: outcome.first_name,
+        last_name: outcome.last_name,
+        is_bot: outcome.is_bot,
+        home_dc: snapshot.home_dc,
+    })
+}
+
+pub(super) async fn persist_snapshot_and_profile(
+    engine: &EngineHandle,
+    app_profile: &AppProfile,
+    snapshot: &SessionSnapshot,
+    profile: AuthOutcome,
+    now_ms: i64,
+) -> Result<tdl_storage::SessionRevision, EngineError> {
+    let proxy_password = extract_proxy_password(&engine.config().app.proxy);
+    engine
+        .storage()
+        .save_new_login(
+            engine.secrets(),
+            &engine.config().app.namespace,
+            app_profile,
+            (profile, proxy_password),
+            snapshot,
+            now_ms,
+        )
+        .await
+        .map_err(EngineError::from)
+}
+
+pub(crate) fn extract_proxy_password(proxy: &ProxyConfig) -> Option<Zeroizing<String>> {
+    match proxy {
+        ProxyConfig::Direct => None,
+        ProxyConfig::Socks5 { password, .. } | ProxyConfig::HttpConnect { password, .. } => {
+            password.clone().map(Zeroizing::new)
+        }
+    }
+}

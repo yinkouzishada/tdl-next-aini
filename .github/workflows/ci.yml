@@ -1,0 +1,254 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+      - 'NOTICE'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - 'LICENSE'
+      - 'NOTICE'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-policy:
+    name: Lint & Supply-Chain Policy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Clippy and rustdoc leave check metadata, not the rlibs the test and E2E jobs
+          # link against; a separate key keeps this job from claiming theirs first.
+          shared-key: "lint"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path benches/rust_baseline/Cargo.toml -- --check
+
+      - name: Run clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --all-targets --locked -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --features tui --all-targets --locked -- -D warnings
+          cargo clippy -p tdl-cli --no-default-features --features serve --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target --all-targets -- -D warnings
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Check licenses and advisories (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Install actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="actionlint_1.7.12_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/${ARCHIVE}"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/${ARCHIVE}" | sha256sum -c -
+          sudo tar -xzf "/tmp/${ARCHIVE}" -C /usr/local/bin actionlint
+          rm -f "/tmp/${ARCHIVE}"
+          actionlint -version
+
+      - name: Test benchmark reports
+        run: python3 -m unittest discover -s benches/rust_baseline
+
+      - name: Validate install scripts, npm stager, and GitHub workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          SH_SCRIPTS=(
+            scripts/install.sh
+            scripts/npm-bootstrap.sh
+            tests/e2e/run_e2e.sh
+            benches/rust_baseline/run_benchmarks.sh
+          )
+          for script in "${SH_SCRIPTS[@]}"; do
+            bash -n "$script"
+          done
+          sh -n scripts/install.sh
+          shellcheck "${SH_SCRIPTS[@]}"
+          pwsh -NoProfile -Command - <<'PS1'
+          $e = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e) > $null
+          if ($e.Count -gt 0) {
+              $e
+              exit 1
+          }
+          PS1
+          python3 scripts/stage-npm.py --self-test
+          # actionlint v1.7.12 does not yet parse the release queue setting.
+          for workflow in .github/workflows/{release,npm-publish}.yml; do
+            yq -e '.concurrency.queue == "max" and .concurrency.cancel-in-progress == false' "$workflow"
+          done
+          actionlint -color .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/npm-publish.yml
+
+  rust-test:
+    name: Rust Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-latest
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "workspace"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run benchmark workspace tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path benches/rust_baseline/Cargo.toml --locked --target-dir target
+
+      - name: Check Windows installer rejects a directory target
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ("tdln install test-" + [Guid]::NewGuid().ToString("N"))
+          $target = Join-Path $dir 'tdln.exe'
+          New-Item -ItemType Directory -Path $target -Force | Out-Null
+          try {
+              # An invalid URI prevents a network request or PATH changes even on regression.
+              $env:TDLN_DOWNLOAD_BASE_URL = 'https://[invalid'
+              $message = powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/install.ps1 -Version v9.9.9 -InstallDir $dir | Out-String
+              $code = $LASTEXITCODE
+              if ($code -ne 1 -or $message -notlike '*is a directory*') {
+                  throw "Expected directory rejection before download (exit $code): $message"
+              }
+              if (-not (Test-Path -LiteralPath $target -PathType Container) -or @(Get-ChildItem -LiteralPath $target -Force).Count -ne 0) {
+                  throw "The installer changed the directory at '$target'"
+              }
+              $global:LASTEXITCODE = 0
+          } finally {
+              Remove-Item -LiteralPath $dir -Recurse -Force
+          }
+
+      - name: Run CLI feature-subset tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test -p tdl-cli --no-default-features --locked
+          cargo test -p tdl-cli --no-default-features --features tui --locked
+          cargo test -p tdl-cli --no-default-features --features serve --locked
+
+  cross-check:
+    name: Cross-Check (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            cross_gcc: false
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            cross_gcc: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "cross-${{ matrix.target }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install aarch64 Linux cross-compiler
+        if: matrix.cross_gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Check workspace for target
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo check --workspace --all-targets --locked --target "${{ matrix.target }}"
+
+  e2e-offline:
+    name: E2E Offline Suite
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Restore what the Linux test job saves; that job builds a superset of these
+          # dependencies, so it is the one that should own the key.
+          shared-key: "workspace"
+          save-if: false
+
+      - name: Setup uv and Python 3.13
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: "tests/e2e/uv.lock"
+
+      - name: Build tdln and tdl-mock-dc binaries
+        run: cargo build --locked --bin tdln --bin tdl-mock-dc
+
+      - name: Run E2E harness selftests
+        env:
+          TDLN_BIN: ${{ github.workspace }}/target/debug/tdln
+          TDLN_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
+        run: ./tests/e2e/run_e2e.sh -m selftest -v
+
+      - name: Run E2E offline product suite (Tiers 1-4)
+        env:
+          TDLN_BIN: ${{ github.workspace }}/target/debug/tdln
+          TDLN_MOCK_DC_BIN: ${{ github.workspace }}/target/debug/tdl-mock-dc
+        run: ./tests/e2e/run_e2e.sh -m "not live_telegram and not selftest" -v

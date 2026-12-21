@@ -1,0 +1,37 @@
+[package]
+name = "tdl-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Authenticated localhost HTTP byte-range server for TDL Next."
+
+[lints]
+workspace = true
+
+[dependencies]
+tdl-core.workspace = true
+tdl-engine.workspace = true
+tdl-protocol.workspace = true
+tdl-storage.workspace = true
+
+bytes.workspace = true
+hashlink.workspace = true
+http.workspace = true
+httpdate.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tdl-testkit.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

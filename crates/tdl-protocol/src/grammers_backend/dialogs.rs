@@ -1,0 +1,610 @@
+use std::collections::{HashMap, HashSet};
+
+use grammers_tl_types as tl;
+
+use super::{GrammersBackend, MainHandle, invoke_dc_with_timeout};
+use crate::error::ProtocolError;
+use crate::fileref::{tl_peer_key, to_input_channel, to_input_peer};
+use crate::types::{
+    DialogSummary, ForumTopicSummary, ParticipantFilter, PeerIdKind, PeerRefData, UserSummary,
+};
+
+#[derive(Default)]
+struct DialogList {
+    items: Vec<DialogSummary>,
+    seen: HashSet<(PeerIdKind, i64)>,
+    raw: HashSet<(PeerIdKind, i64)>,
+}
+
+fn next_page_offset(offset: i32, step: usize, count: i32) -> Option<i32> {
+    let next = offset.checked_add(i32::try_from(step).ok()?)?;
+    (next > offset && next < count).then_some(next)
+}
+
+impl GrammersBackend {
+    async fn fetch_blocked_peers(
+        &self,
+        handle: &MainHandle,
+        home_dc: i32,
+    ) -> Result<HashSet<(PeerIdKind, i64)>, ProtocolError> {
+        let mut blocked_peers: HashSet<(PeerIdKind, i64)> = HashSet::new();
+        let mut block_offset = 0i32;
+        loop {
+            let resp = invoke_dc_with_timeout(
+                handle,
+                home_dc,
+                &tl::functions::contacts::GetBlocked {
+                    my_stories_from: false,
+                    offset: block_offset,
+                    limit: 100,
+                },
+                self.config.reconnect_timeout,
+            )
+            .await?;
+            let (entries, total) = match resp {
+                tl::enums::contacts::Blocked::Blocked(b) => (b.blocked, None),
+                tl::enums::contacts::Blocked::Slice(b) => (b.blocked, Some(b.count)),
+            };
+            let batch_len = entries.len();
+            for tl::enums::PeerBlocked::Blocked(pb) in entries {
+                blocked_peers.insert(tl_peer_key(&pb.peer_id));
+            }
+            let Some(next) =
+                total.and_then(|count| next_page_offset(block_offset, batch_len, count))
+            else {
+                break;
+            };
+            block_offset = next;
+        }
+        Ok(blocked_peers)
+    }
+
+    pub(super) async fn list_dialogs_impl(&self) -> Result<Vec<DialogSummary>, ProtocolError> {
+        let handle = self.home_handle().await?;
+        let home_dc = self.session.home_dc_id();
+        let blocked_peers = self.fetch_blocked_peers(&handle, home_dc).await?;
+
+        let mut list = DialogList::default();
+        let mut seen_cursors: HashSet<(i32, i32, PeerIdKind, i64)> = HashSet::new();
+        let mut offset_date = 0i32;
+        let mut offset_id = 0i32;
+        let mut offset_peer = tl::enums::InputPeer::Empty;
+
+        loop {
+            let resp = invoke_dc_with_timeout(
+                &handle,
+                home_dc,
+                &tl::functions::messages::GetDialogs {
+                    exclude_pinned: false,
+                    folder_id: None,
+                    offset_date,
+                    offset_id,
+                    offset_peer: offset_peer.clone(),
+                    limit: 100,
+                    hash: 0,
+                },
+                self.config.reconnect_timeout,
+            )
+            .await?;
+
+            let Some((next_date, next_id, next_peer)) =
+                self.append_dialog_page(&mut list, resp, &blocked_peers, offset_date)
+            else {
+                break;
+            };
+            if !seen_cursors.insert((next_date, next_id, next_peer.kind, next_peer.id)) {
+                break;
+            }
+            offset_id = next_id;
+            offset_date = next_date;
+            offset_peer = to_input_peer(&next_peer);
+        }
+
+        Ok(list.items)
+    }
+
+    fn append_dialog_page(
+        &self,
+        list: &mut DialogList,
+        resp: tl::enums::messages::Dialogs,
+        blocked_peers: &HashSet<(PeerIdKind, i64)>,
+        offset_date: i32,
+    ) -> Option<(i32, i32, PeerRefData)> {
+        let (dialogs, messages, chats, users, total_count) = match resp {
+            tl::enums::messages::Dialogs::Dialogs(d) => {
+                (d.dialogs, d.messages, d.chats, d.users, None)
+            }
+            tl::enums::messages::Dialogs::Slice(d) => (
+                d.dialogs,
+                d.messages,
+                d.chats,
+                d.users,
+                Some(usize::try_from(d.count).unwrap_or(0)),
+            ),
+            tl::enums::messages::Dialogs::NotModified(_) => return None,
+        };
+
+        if dialogs.is_empty() {
+            return None;
+        }
+
+        let mut user_map = HashMap::new();
+        for u in users {
+            if let tl::enums::User::User(inner) = u {
+                user_map.insert(inner.id, inner);
+            }
+        }
+        let chat_map = index_chats(chats);
+        let mut saw_unpinned = false;
+        let mut last_unpinned_dated: Option<(i32, i32, PeerRefData)> = None;
+        let mut last_pinned_dated: Option<(i32, i32, PeerRefData)> = None;
+        let mut last_any_cursor: Option<(i32, PeerRefData)> = None;
+
+        for dlg in dialogs {
+            let tl::enums::Dialog::Dialog(d) = dlg else {
+                continue;
+            };
+            let key = tl_peer_key(&d.peer);
+            list.raw.insert(key);
+            if !d.pinned {
+                saw_unpinned = true;
+            }
+            let summary = dialog_summary_for_peer(&d.peer, &user_map, &chat_map);
+            // An unavailable chat can still anchor the next page. Use
+            // its identifiers only for pagination, never for the cache.
+            let Some(cursor_peer) = summary
+                .as_ref()
+                .map(|s| s.peer.clone())
+                .or_else(|| unavailable_dialog_cursor(chat_map.get(&key)?))
+            else {
+                continue;
+            };
+            if let Some(date) = top_message_date(&messages, &cursor_peer, d.top_message)
+                && date > 0
+            {
+                if d.pinned {
+                    last_pinned_dated = Some((date, d.top_message, cursor_peer.clone()));
+                } else {
+                    last_unpinned_dated = Some((date, d.top_message, cursor_peer.clone()));
+                }
+            }
+            last_any_cursor = Some((d.top_message, cursor_peer));
+            let Some(summary) = summary else {
+                continue;
+            };
+            self.session.seed_peer(summary.peer.clone());
+            if blocked_peers.contains(&key) || !list.seen.insert(key) {
+                continue;
+            }
+            list.items.push(summary);
+        }
+
+        if total_count.is_none_or(|c| list.raw.len() >= c) {
+            return None;
+        }
+        let last_dated_cursor = if saw_unpinned {
+            last_unpinned_dated
+        } else {
+            last_pinned_dated
+        };
+        next_dialog_cursor(last_dated_cursor, last_any_cursor, offset_date)
+    }
+}
+
+/// Computes the next `messages.getDialogs` cursor, preferring the last dialog on the page whose
+/// top message carries a positive timestamp so a trailing empty/deleted top message neither
+/// truncates page 1 nor reuses an older page's `offset_date`.
+fn next_dialog_cursor(
+    last_dated: Option<(i32, i32, PeerRefData)>,
+    last_any: Option<(i32, PeerRefData)>,
+    prev_offset_date: i32,
+) -> Option<(i32, i32, PeerRefData)> {
+    if let Some((date, top_msg, peer)) = last_dated
+        && date > 0
+    {
+        return Some((date, top_msg, peer));
+    }
+    if prev_offset_date > 0 {
+        let (top_msg, peer) = last_any?;
+        return Some((prev_offset_date, top_msg, peer));
+    }
+    None
+}
+
+/// Computes the next `messages.getForumTopics` cursor, keeping the last live topic's cursor
+/// over a trailing `ForumTopic::Deleted` entry so deleted entries never reset `offset_date`/
+/// `offset_id` back to `(0, 0)`.
+fn next_forum_topic_cursor(
+    last_topic_cursor: Option<(i32, i32, i32)>,
+    last_deleted_id: Option<i32>,
+    prev_offset_date: i32,
+    prev_offset_id: i32,
+) -> Option<(i32, i32, i32)> {
+    last_topic_cursor.or_else(|| last_deleted_id.map(|id| (prev_offset_date, prev_offset_id, id)))
+}
+
+impl GrammersBackend {
+    pub(super) async fn list_forum_topics_impl(
+        &self,
+        peer: &PeerRefData,
+    ) -> Result<Vec<ForumTopicSummary>, ProtocolError> {
+        let handle = self.home_handle().await?;
+        let home_dc = self.session.home_dc_id();
+        let input_peer = to_input_peer(peer);
+
+        let mut out = Vec::new();
+        let mut seen_offsets: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut seen_raw_topics: HashSet<i32> = HashSet::new();
+        let mut seen_topic_ids: HashSet<i32> = HashSet::new();
+        let mut offset_date = 0i32;
+        let mut offset_id = 0i32;
+        let mut offset_topic = 0i32;
+
+        loop {
+            if !seen_offsets.insert((offset_date, offset_id, offset_topic)) {
+                break;
+            }
+            let tl::enums::messages::ForumTopics::Topics(batch) = invoke_dc_with_timeout(
+                &handle,
+                home_dc,
+                &tl::functions::messages::GetForumTopics {
+                    peer: input_peer.clone(),
+                    q: None,
+                    offset_date,
+                    offset_id,
+                    offset_topic,
+                    limit: 100,
+                },
+                self.config.reconnect_timeout,
+            )
+            .await?;
+
+            if batch.topics.is_empty() {
+                break;
+            }
+
+            let mut last_topic_cursor: Option<(i32, i32, i32)> = None;
+            let mut last_deleted_id: Option<i32> = None;
+            for topic in batch.topics {
+                match topic {
+                    tl::enums::ForumTopic::Topic(t) => {
+                        seen_raw_topics.insert(t.id);
+                        let next_date = if batch.order_by_create_date {
+                            t.date
+                        } else {
+                            top_message_date(&batch.messages, peer, t.top_message).unwrap_or(t.date)
+                        };
+                        last_topic_cursor = Some((next_date, t.top_message, t.id));
+                        if seen_topic_ids.insert(t.id) {
+                            out.push(ForumTopicSummary {
+                                id: t.id,
+                                title: t.title,
+                            });
+                        }
+                    }
+                    tl::enums::ForumTopic::Deleted(d) => {
+                        seen_raw_topics.insert(d.id);
+                        last_deleted_id = Some(d.id);
+                    }
+                }
+            }
+
+            if seen_raw_topics.len() >= usize::try_from(batch.count).unwrap_or(0) {
+                break;
+            }
+            let Some((nd, ni, nt)) =
+                next_forum_topic_cursor(last_topic_cursor, last_deleted_id, offset_date, offset_id)
+            else {
+                break;
+            };
+            offset_date = nd;
+            offset_id = ni;
+            offset_topic = nt;
+        }
+
+        Ok(out)
+    }
+
+    pub(super) async fn list_participants_impl(
+        &self,
+        peer: &PeerRefData,
+        filter: ParticipantFilter,
+    ) -> Result<Vec<UserSummary>, ProtocolError> {
+        let handle = self.home_handle().await?;
+        let home_dc = self.session.home_dc_id();
+        let mut out = Vec::new();
+        let mut seen_user_ids: HashSet<i64> = HashSet::new();
+        match peer.kind {
+            PeerIdKind::Channel => {
+                let tl_filter = match filter {
+                    ParticipantFilter::Default => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent
+                    }
+                    ParticipantFilter::Admins => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins
+                    }
+                    ParticipantFilter::Kicked { query } => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsKicked(
+                            tl::types::ChannelParticipantsKicked { q: query },
+                        )
+                    }
+                    ParticipantFilter::Banned { query } => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsBanned(
+                            tl::types::ChannelParticipantsBanned { q: query },
+                        )
+                    }
+                    ParticipantFilter::Bots => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsBots
+                    }
+                    ParticipantFilter::Search { query } => {
+                        tl::enums::ChannelParticipantsFilter::ChannelParticipantsSearch(
+                            tl::types::ChannelParticipantsSearch { q: query },
+                        )
+                    }
+                };
+                let mut offset = 0i32;
+                loop {
+                    let tl::enums::channels::ChannelParticipants::Participants(batch) =
+                        invoke_dc_with_timeout(
+                            &handle,
+                            home_dc,
+                            &tl::functions::channels::GetParticipants {
+                                channel: to_input_channel(peer)?,
+                                filter: tl_filter.clone(),
+                                offset,
+                                limit: 200,
+                                hash: 0,
+                            },
+                            self.config.reconnect_timeout,
+                        )
+                        .await?
+                    else {
+                        break;
+                    };
+                    let count = batch.count;
+                    let step = push_channel_participants(batch, &mut seen_user_ids, &mut out);
+                    let Some(next) = next_page_offset(offset, step, count) else {
+                        break;
+                    };
+                    offset = next;
+                }
+            }
+            PeerIdKind::Chat => {
+                let tl::enums::messages::ChatFull::Full(full) = invoke_dc_with_timeout(
+                    &handle,
+                    home_dc,
+                    &tl::functions::messages::GetFullChat { chat_id: peer.id },
+                    self.config.reconnect_timeout,
+                )
+                .await?;
+                return filter_chat_users(full, &filter);
+            }
+            PeerIdKind::User => {}
+        }
+        Ok(out)
+    }
+}
+
+/// Indexes TL `Chat` and `Channel` entries by `(PeerIdKind, id)` so basic groups and
+/// channels sharing a numeric ID never overwrite each other.
+fn index_chats(chats: Vec<tl::enums::Chat>) -> HashMap<(PeerIdKind, i64), tl::enums::Chat> {
+    let mut chat_map = HashMap::with_capacity(chats.len());
+    for c in chats {
+        match &c {
+            tl::enums::Chat::Chat(_)
+            | tl::enums::Chat::Forbidden(_)
+            | tl::enums::Chat::Empty(_) => {
+                chat_map.insert((PeerIdKind::Chat, c.id()), c);
+            }
+            tl::enums::Chat::Channel(_) | tl::enums::Chat::ChannelForbidden(_) => {
+                chat_map.insert((PeerIdKind::Channel, c.id()), c);
+            }
+            _ => {}
+        }
+    }
+    chat_map
+}
+
+fn unavailable_dialog_cursor(chat: &tl::enums::Chat) -> Option<PeerRefData> {
+    let (kind, access_hash) = match chat {
+        tl::enums::Chat::ChannelForbidden(ch) => (PeerIdKind::Channel, Some(ch.access_hash)),
+        tl::enums::Chat::Forbidden(_) | tl::enums::Chat::Empty(_) => (PeerIdKind::Chat, None),
+        _ => return None,
+    };
+    Some(PeerRefData {
+        kind,
+        id: chat.id(),
+        access_hash,
+    })
+}
+
+pub(super) fn channel_dialog_summary(ch: &tl::types::Channel) -> DialogSummary {
+    DialogSummary {
+        peer: PeerRefData {
+            id: ch.id,
+            kind: PeerIdKind::Channel,
+            access_hash: ch.access_hash,
+        },
+        title: ch.title.clone(),
+        username: ch.username.clone(),
+        is_forum: ch.forum,
+        is_broadcast: ch.broadcast,
+        is_megagroup: ch.megagroup || ch.gigagroup,
+        noforwards: ch.noforwards,
+    }
+}
+
+pub(super) fn user_summary_from_tl(user: tl::types::User) -> UserSummary {
+    UserSummary {
+        id: user.id,
+        access_hash: user.access_hash,
+        username: user.username,
+        phone: user.phone,
+        first_name: user.first_name,
+        last_name: user.last_name,
+        is_bot: user.bot,
+    }
+}
+
+fn dialog_summary_for_peer(
+    peer: &tl::enums::Peer,
+    user_map: &HashMap<i64, tl::types::User>,
+    chat_map: &HashMap<(PeerIdKind, i64), tl::enums::Chat>,
+) -> Option<DialogSummary> {
+    match peer {
+        tl::enums::Peer::User(u) => user_map.get(&u.user_id).map(|usr| DialogSummary {
+            peer: PeerRefData {
+                id: usr.id,
+                kind: PeerIdKind::User,
+                access_hash: usr.access_hash,
+            },
+            title: [usr.first_name.as_deref(), usr.last_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            username: usr.username.clone(),
+            is_forum: false,
+            is_broadcast: false,
+            is_megagroup: false,
+            noforwards: false,
+        }),
+        tl::enums::Peer::Chat(c) => match chat_map.get(&(PeerIdKind::Chat, c.chat_id)) {
+            Some(tl::enums::Chat::Chat(ch)) => Some(DialogSummary {
+                peer: PeerRefData {
+                    id: ch.id,
+                    kind: PeerIdKind::Chat,
+                    access_hash: None,
+                },
+                title: ch.title.clone(),
+                username: None,
+                is_forum: false,
+                is_broadcast: false,
+                is_megagroup: false,
+                noforwards: ch.noforwards,
+            }),
+            _ => None,
+        },
+        tl::enums::Peer::Channel(p) => match chat_map.get(&(PeerIdKind::Channel, p.channel_id)) {
+            Some(tl::enums::Chat::Channel(ch)) => Some(channel_dialog_summary(ch)),
+            _ => None,
+        },
+    }
+}
+
+/// Date of `peer`'s message `id` among a `messages.getDialogs` page's top messages, which
+/// `getDialogs` takes back as the next page's `offset_date`. Channel message ids are only
+/// unique within their channel, so the message must match the peer as well as the id.
+fn top_message_date(messages: &[tl::enums::Message], peer: &PeerRefData, id: i32) -> Option<i32> {
+    messages.iter().find_map(|m| {
+        let (msg_id, msg_peer, date) = match m {
+            tl::enums::Message::Message(m) => (m.id, &m.peer_id, m.date),
+            tl::enums::Message::Service(m) => (m.id, &m.peer_id, m.date),
+            tl::enums::Message::Empty(_) => return None,
+        };
+        (msg_id == id && tl_peer_key(msg_peer) == (peer.kind, peer.id)).then_some(date)
+    })
+}
+
+/// Keep the first full user for each member ID. A response may include
+/// auxiliary users such as inviters and moderators.
+fn participant_users(
+    users: Vec<tl::enums::User>,
+    mut ids: HashSet<i64>,
+) -> impl Iterator<Item = UserSummary> {
+    users.into_iter().filter_map(move |u| match u {
+        tl::enums::User::User(user) if ids.remove(&user.id) => Some(user_summary_from_tl(user)),
+        _ => None,
+    })
+}
+
+fn channel_participant_user_id(part: &tl::enums::ChannelParticipant) -> Option<i64> {
+    match part {
+        tl::enums::ChannelParticipant::Participant(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::ParticipantSelf(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::Creator(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::Admin(p) => Some(p.user_id),
+        tl::enums::ChannelParticipant::Banned(p) => match &p.peer {
+            tl::enums::Peer::User(u) => Some(u.user_id),
+            _ => None,
+        },
+        tl::enums::ChannelParticipant::Left(p) => match &p.peer {
+            tl::enums::Peer::User(u) => Some(u.user_id),
+            _ => None,
+        },
+    }
+}
+
+/// Filters `batch.users` against `batch.participants` so auxiliary users (such as
+/// `kicked_by`, `promoted_by`, or `inviter_id`) are never reported as members, and
+/// returns the participant count used to advance the server pagination offset.
+fn push_channel_participants(
+    batch: tl::types::channels::ChannelParticipants,
+    seen_user_ids: &mut HashSet<i64>,
+    out: &mut Vec<UserSummary>,
+) -> usize {
+    let step = batch.participants.len();
+    let ids = batch
+        .participants
+        .iter()
+        .filter_map(channel_participant_user_id)
+        .collect();
+    out.extend(participant_users(batch.users, ids).filter(|user| seen_user_ids.insert(user.id)));
+    step
+}
+
+/// Applies `ParticipantFilter` client-side to a basic group's `messages.getFullChat` response.
+fn filter_chat_users(
+    full: tl::types::messages::ChatFull,
+    filter: &ParticipantFilter,
+) -> Result<Vec<UserSummary>, ProtocolError> {
+    if matches!(
+        filter,
+        ParticipantFilter::Kicked { .. } | ParticipantFilter::Banned { .. }
+    ) {
+        return Ok(Vec::new());
+    }
+    let admins_only = matches!(filter, ParticipantFilter::Admins);
+    let allowed_ids: HashSet<i64> = match full.full_chat {
+        tl::enums::ChatFull::Full(chat_full) => match chat_full.participants {
+            tl::enums::ChatParticipants::Participants(p) => p
+                .participants
+                .into_iter()
+                .filter_map(|part| match part {
+                    tl::enums::ChatParticipant::Creator(c) => Some(c.user_id),
+                    tl::enums::ChatParticipant::Admin(a) => Some(a.user_id),
+                    tl::enums::ChatParticipant::Participant(u) => {
+                        (!admins_only).then_some(u.user_id)
+                    }
+                })
+                .collect(),
+            tl::enums::ChatParticipants::Forbidden(_) => {
+                return Err(ProtocolError::PermissionDenied(
+                    "the basic group's participant list is hidden".into(),
+                ));
+            }
+        },
+        _ => HashSet::new(),
+    };
+    let mut users: Vec<_> = participant_users(full.users, allowed_ids).collect();
+    match filter {
+        ParticipantFilter::Bots => users.retain(|user| user.is_bot),
+        ParticipantFilter::Search { query } => {
+            let needle = query.trim().to_lowercase();
+            if !needle.is_empty() {
+                users.retain(|u| {
+                    [&u.username, &u.first_name, &u.last_name, &u.phone]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.to_lowercase().contains(&needle))
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(users)
+}
+
+#[cfg(test)]
+mod tests;

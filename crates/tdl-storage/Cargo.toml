@@ -1,0 +1,39 @@
+[package]
+name = "tdl-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "SQLite WAL persistence, crash reconciliation, OS keychain/vault secrets, and native backup/recovery for TDL Next."
+
+[lints]
+workspace = true
+
+[dependencies]
+tdl-core.workspace = true
+tdl-protocol.workspace = true
+
+argon2.workspace = true
+base64.workspace = true
+crc32fast.workspace = true
+keyring.workspace = true
+ring.workspace = true
+rusqlite = { workspace = true, features = ["cache"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+same-file.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }

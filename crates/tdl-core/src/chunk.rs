@@ -1,0 +1,565 @@
+use serde::{Deserialize, Serialize};
+use tdl_protocol::{ChunkSpec, MAX_PLANNED_CHUNKS, ONE_MIB, validate_download_chunk};
+
+use crate::error::CoreError;
+
+/// Alignment granularity for Telegram `upload.getFile` chunk scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChunkAlign {
+    /// Standard 4 KiB alignment (`limit` must divide 1 MiB).
+    Standard4KiB,
+    /// Precise 1 KiB alignment (`precise = true`).
+    Precise1KiB,
+}
+
+impl ChunkAlign {
+    /// Returns true if this mode uses `precise = true` (1 KiB alignment).
+    const fn is_precise(self) -> bool {
+        matches!(self, Self::Precise1KiB)
+    }
+
+    /// Returns the alignment quantum in bytes (`4096` or `1024`).
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Standard4KiB => 4096,
+            Self::Precise1KiB => 1024,
+        }
+    }
+}
+
+/// Half-open byte interval `[start, end)` with `start < end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl ByteRange {
+    /// Returns the number of bytes covered by `[start, end)`.
+    pub const fn len(self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Returns true if the range covers zero bytes.
+    pub const fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+}
+
+/// Interval-coalescing bitmap tracking completed byte ranges within `[0, total_size)`.
+///
+/// Invariant: `ranges` are strictly sorted, non-empty (`start < end <= total_size`),
+/// disjoint, and non-adjacent (`ranges[i].end < ranges[i+1].start`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkBitmap {
+    total_size: u64,
+    ranges: Vec<ByteRange>,
+}
+
+impl ChunkBitmap {
+    /// Creates an empty bitmap for a file of `total_size` bytes.
+    pub fn new(total_size: u64) -> Self {
+        Self {
+            total_size,
+            ranges: Vec::new(),
+        }
+    }
+
+    /// Returns the total expected file size in bytes.
+    pub const fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    /// Returns the sorted, disjoint, non-adjacent completed byte ranges.
+    pub fn ranges(&self) -> &[ByteRange] {
+        &self.ranges
+    }
+
+    /// Marks `[offset, offset + len)` (clamped to `total_size`) as completed and coalesces intervals.
+    pub fn mark_range_done(&mut self, offset: u64, len: u64) {
+        if len == 0 || offset >= self.total_size {
+            return;
+        }
+        let end = offset.saturating_add(len).min(self.total_size);
+        debug_assert!(end > offset);
+        self.insert_coalesced(ByteRange { start: offset, end });
+    }
+
+    fn insert_coalesced(&mut self, mut new_range: ByteRange) {
+        let pos = self.ranges.partition_point(|r| r.end < new_range.start);
+        let mut merge_end = pos;
+        while merge_end < self.ranges.len() && self.ranges[merge_end].start <= new_range.end {
+            new_range.start = new_range.start.min(self.ranges[merge_end].start);
+            new_range.end = new_range.end.max(self.ranges[merge_end].end);
+            merge_end += 1;
+        }
+        if pos == merge_end {
+            self.ranges.insert(pos, new_range);
+        } else {
+            self.ranges[pos] = new_range;
+            if merge_end > pos + 1 {
+                self.ranges.drain(pos + 1..merge_end);
+            }
+        }
+    }
+
+    /// Returns total completed bytes.
+    pub fn completed_bytes(&self) -> u64 {
+        self.ranges.iter().map(|r| r.len()).sum()
+    }
+
+    /// Returns true if the entire `[0, total_size)` range is completed (including `total_size == 0`).
+    pub fn is_complete(&self) -> bool {
+        self.total_size == 0
+            || (self.ranges.len() == 1
+                && self.ranges[0]
+                    == ByteRange {
+                        start: 0,
+                        end: self.total_size,
+                    })
+    }
+
+    /// Returns true if `[offset, offset + len)` (clamped to `total_size`) is completely covered.
+    pub fn contains_range(&self, offset: u64, len: u64) -> bool {
+        if len == 0 || offset >= self.total_size {
+            return true;
+        }
+        let end = offset.saturating_add(len).min(self.total_size);
+        let idx = self.ranges.partition_point(|r| r.start <= offset);
+        if idx == 0 {
+            return false;
+        }
+        let prev = self.ranges[idx - 1];
+        prev.start <= offset && prev.end >= end
+    }
+
+    /// Returns exact missing complement intervals within `[0, total_size)`.
+    pub fn missing_ranges(&self) -> Vec<ByteRange> {
+        let mut missing = Vec::new();
+        let mut cursor = 0u64;
+        for &r in &self.ranges {
+            if r.start > cursor {
+                missing.push(ByteRange {
+                    start: cursor,
+                    end: r.start,
+                });
+            }
+            cursor = cursor.max(r.end);
+        }
+        if cursor < self.total_size {
+            missing.push(ByteRange {
+                start: cursor,
+                end: self.total_size,
+            });
+        }
+        missing
+    }
+
+    /// Plans protocol-compliant aligned download chunks covering all missing ranges.
+    pub fn missing_aligned_chunks(
+        &self,
+        chunk_size: i32,
+        align: ChunkAlign,
+    ) -> Result<Vec<ChunkSpec>, CoreError> {
+        if self.is_complete() {
+            return Ok(Vec::new());
+        }
+        if i64::try_from(self.total_size).is_err() {
+            return Err(CoreError::InvalidChunkSpec(format!(
+                "total_size {} exceeds i64::MAX",
+                self.total_size
+            )));
+        }
+        let precise = align.is_precise();
+        validate_download_chunk(0, chunk_size, precise)?;
+        let align_bytes = align.bytes();
+        let step = chunk_size as u64;
+
+        let mut planned: Vec<ChunkSpec> = Vec::new();
+        let mut covered_up_to = 0u64;
+
+        for gap in self.missing_ranges() {
+            let gap_start = gap.start.max(covered_up_to);
+            if gap_start >= gap.end {
+                continue;
+            }
+            // Round down start to alignment boundary so protocol validation always passes.
+            let mut offset = gap_start - (gap_start % align_bytes);
+            debug_assert!(offset >= covered_up_to);
+
+            while offset < gap.end {
+                if planned.len() >= MAX_PLANNED_CHUNKS {
+                    return Err(CoreError::InvalidChunkSpec(format!(
+                        "missing_aligned_chunks exceeded planner cap {MAX_PLANNED_CHUNKS}"
+                    )));
+                }
+                let cap = step.min(ONE_MIB - offset % ONE_MIB);
+                let remaining = (gap.end - offset).min(cap);
+                let limit = if precise {
+                    remaining.div_ceil(align_bytes) * align_bytes
+                } else if gap.end < self.total_size {
+                    // Split interior gaps into legal powers of two without reading whole
+                    // completed blocks. At EOF a larger limit costs no extra payload.
+                    let aligned = remaining.next_multiple_of(align_bytes);
+                    1u64 << aligned.ilog2()
+                } else {
+                    remaining
+                        .next_power_of_two()
+                        .min(1u64 << cap.ilog2())
+                        .max(align_bytes)
+                };
+                let spec = validate_download_chunk(offset, limit as i32, precise)?;
+                offset = offset.checked_add(spec.limit as u64).ok_or_else(|| {
+                    CoreError::InvalidChunkSpec("chunk cursor overflow".to_string())
+                })?;
+                covered_up_to = covered_up_to.max(offset);
+                planned.push(spec);
+            }
+        }
+
+        Ok(planned)
+    }
+
+    /// Serializes ranges as packed little-endian `(start: u64, end: u64)` pairs.
+    pub fn to_compact_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.ranges.len() * 16);
+        for r in &self.ranges {
+            out.extend_from_slice(&r.start.to_le_bytes());
+            out.extend_from_slice(&r.end.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decodes compact `(start: u64, end: u64)` pairs and validates strict sorted/disjoint invariants.
+    pub fn from_compact_bytes(total_size: u64, data: &[u8]) -> Result<Self, CoreError> {
+        if !data.len().is_multiple_of(16) {
+            return Err(CoreError::InvalidChunkSpec(format!(
+                "compact bitmap byte length {} is not a multiple of 16",
+                data.len()
+            )));
+        }
+        let mut ranges = Vec::with_capacity(data.len() / 16);
+        let mut prev_end: Option<u64> = None;
+
+        let (words, _) = data.as_chunks::<8>();
+        for &[start, end] in words.as_chunks::<2>().0 {
+            let start = u64::from_le_bytes(start);
+            let end = u64::from_le_bytes(end);
+            if start >= end || end > total_size {
+                return Err(CoreError::InvalidChunkSpec(format!(
+                    "compact bitmap range [{start}, {end}) out of bounds for total_size {total_size}"
+                )));
+            }
+            if let Some(pe) = prev_end
+                && start <= pe
+            {
+                return Err(CoreError::InvalidChunkSpec(format!(
+                    "compact bitmap ranges not strictly sorted/non-adjacent ({pe} vs {start})"
+                )));
+            }
+            prev_end = Some(end);
+            ranges.push(ByteRange { start, end });
+        }
+
+        Ok(Self { total_size, ranges })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn compact_bitmap_requires_complete_ordered_non_adjacent_pairs() {
+        for words in [
+            &[0u64][..],
+            &[1, 1],
+            &[2, 1],
+            &[0, 11],
+            &[1, 3, 2, 5],
+            &[1, 3, 3, 4],
+            &[5, 6, 1, 2],
+        ] {
+            let bytes: Vec<_> = words.iter().flat_map(|n| n.to_le_bytes()).collect();
+            assert!(
+                ChunkBitmap::from_compact_bytes(10, &bytes).is_err(),
+                "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coalesces_overlapping_and_adjacent_ranges() {
+        let mut bm = ChunkBitmap::new(10_000);
+        bm.mark_range_done(4096, 4096);
+        bm.mark_range_done(0, 4096);
+        assert_eq!(
+            bm.ranges(),
+            &[ByteRange {
+                start: 0,
+                end: 8192
+            }]
+        );
+        assert_eq!(bm.completed_bytes(), 8192);
+        assert_eq!(
+            bm.missing_ranges(),
+            vec![ByteRange {
+                start: 8192,
+                end: 10_000
+            }]
+        );
+        assert!(!bm.is_complete());
+        bm.mark_range_done(8000, 5000);
+        assert!(bm.is_complete());
+        assert!(bm.missing_ranges().is_empty());
+    }
+
+    #[test]
+    fn zero_byte_bitmap_is_complete() {
+        let bm = ChunkBitmap::new(0);
+        assert!(bm.is_complete());
+        assert_eq!(bm.completed_bytes(), 0);
+        assert!(bm.missing_ranges().is_empty());
+        assert!(
+            bm.missing_aligned_chunks(524_288, ChunkAlign::Standard4KiB)
+                .expect("chunks")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unaligned_mid_file_gap_rounds_down_to_valid_alignment() {
+        let mut bm = ChunkBitmap::new(20_000);
+        bm.mark_range_done(0, 5000);
+        let chunks = bm
+            .missing_aligned_chunks(8192, ChunkAlign::Standard4KiB)
+            .expect("chunks");
+        assert!(!chunks.is_empty());
+        assert_eq!(chunks[0].offset, 4096);
+        for c in &chunks {
+            assert!(validate_download_chunk(c.offset, c.limit, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn plans_tail_across_one_mib_boundary_in_both_modes() {
+        let kib = 1024;
+        let start = ONE_MIB - 12 * kib;
+        let mut bitmap = ChunkBitmap::new(ONE_MIB + 5 * kib);
+        bitmap.mark_range_done(0, start);
+        for (align, expected) in [
+            (
+                ChunkAlign::Standard4KiB,
+                vec![(start, 8192), (ONE_MIB - 4 * kib, 4096), (ONE_MIB, 8192)],
+            ),
+            (
+                ChunkAlign::Precise1KiB,
+                vec![(start, 12_288), (ONE_MIB, 5120)],
+            ),
+        ] {
+            let actual: Vec<_> = bitmap
+                .missing_aligned_chunks(32_768, align)
+                .expect("plan")
+                .iter()
+                .map(|chunk| (chunk.offset, chunk.limit))
+                .collect();
+            assert_eq!(actual, expected, "{align:?}");
+        }
+    }
+
+    #[test]
+    fn partial_resume_standard_4kib_handles_all_challenger_and_reviewer_gaps() {
+        let total_size = 2_000_000u64;
+        let chunk_size = 524_288i32;
+
+        let cases: &[&[(u64, u64)]] = &[
+            &[(0, 4096)],
+            &[(0, 500_000)],
+            &[(0, 528_384)],
+            &[(0, ONE_MIB - 12_288)],
+            &[(100_000, 150_000)],
+            &[(0, 12_288)],
+        ];
+
+        for done_ranges in cases {
+            let mut bm = ChunkBitmap::new(total_size);
+            for &(start, end) in *done_ranges {
+                bm.mark_range_done(start, end - start);
+            }
+            let chunks = bm
+                .missing_aligned_chunks(chunk_size, ChunkAlign::Standard4KiB)
+                .unwrap_or_else(|e| panic!("failed for done={done_ranges:?}: {e}"));
+            assert!(!chunks.is_empty());
+
+            let mut covered = ChunkBitmap::new(total_size);
+            let mut prev_end = 0u64;
+            for spec in &chunks {
+                assert!(validate_download_chunk(spec.offset, spec.limit, false).is_ok());
+                let end_incl = spec.offset + (spec.limit as u64) - 1;
+                assert_eq!(spec.offset / ONE_MIB, end_incl / ONE_MIB);
+                assert!(spec.offset >= prev_end);
+                prev_end = spec.offset + (spec.limit as u64);
+                covered.mark_range_done(spec.offset, spec.limit as u64);
+            }
+            for gap in bm.missing_ranges() {
+                assert!(
+                    covered.contains_range(gap.start, gap.len()),
+                    "gap [{}, {}) not covered for done={done_ranges:?}",
+                    gap.start,
+                    gap.end
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_aligned_chunks_enforces_max_planned_chunks() {
+        // 10 GiB file with 4 KiB chunks would require 2_621_440 chunks (> MAX_PLANNED_CHUNKS = 2_097_152).
+        let bm = ChunkBitmap::new(10 * 1024 * ONE_MIB);
+        let err = bm
+            .missing_aligned_chunks(4096, ChunkAlign::Standard4KiB)
+            .expect_err("must reject exceeding MAX_PLANNED_CHUNKS");
+        assert!(matches!(err, CoreError::InvalidChunkSpec(_)));
+    }
+
+    #[test]
+    fn chunk_bitmap_coalesces_sequential_out_of_order_and_bridging_ranges() {
+        let mut bm = ChunkBitmap::new(4096);
+        // Sequential append fast-path + contiguous tail coalesce
+        bm.mark_range_done(0, 512);
+        bm.mark_range_done(512, 512);
+        assert_eq!(
+            bm.ranges(),
+            &[ByteRange {
+                start: 0,
+                end: 1024
+            }]
+        );
+
+        // Disjoint append
+        bm.mark_range_done(2048, 512);
+        bm.mark_range_done(3072, 512);
+        assert_eq!(
+            bm.ranges(),
+            &[
+                ByteRange {
+                    start: 0,
+                    end: 1024
+                },
+                ByteRange {
+                    start: 2048,
+                    end: 2560
+                },
+                ByteRange {
+                    start: 3072,
+                    end: 3584
+                },
+            ]
+        );
+
+        // Tail overlap extending left past last.start but after prev.end
+        bm.mark_range_done(2800, 400);
+        assert_eq!(
+            bm.ranges(),
+            &[
+                ByteRange {
+                    start: 0,
+                    end: 1024
+                },
+                ByteRange {
+                    start: 2048,
+                    end: 2560
+                },
+                ByteRange {
+                    start: 2800,
+                    end: 3584
+                },
+            ]
+        );
+
+        // Out-of-order range bridging multiple gaps into one range
+        bm.mark_range_done(1024, 1800);
+        assert_eq!(
+            bm.ranges(),
+            &[ByteRange {
+                start: 0,
+                end: 3584
+            }]
+        );
+        assert_eq!(bm.completed_bytes(), 3584);
+    }
+
+    proptest! {
+        #[test]
+        fn chunk_spec_protocol_parity(
+            total_size in 1u64..(12 * ONE_MIB),
+            shift in 2u32..=7u32,
+            precise in any::<bool>(),
+            done_ops in proptest::collection::vec((0u64..(12 * ONE_MIB), 0u64..(2 * ONE_MIB)), 0..16),
+        ) {
+            let chunk_size = 1024i32 << shift;
+            let align = if precise { ChunkAlign::Precise1KiB } else { ChunkAlign::Standard4KiB };
+            let mut bm = ChunkBitmap::new(total_size);
+            for (off, len) in done_ops {
+                bm.mark_range_done(off, len);
+            }
+            let chunks = bm.missing_aligned_chunks(chunk_size, align).expect("plan");
+            let mut covered = ChunkBitmap::new(total_size);
+            let mut prev_end = 0u64;
+            for spec in &chunks {
+                prop_assert!(spec.offset >= prev_end);
+                prop_assert!(validate_download_chunk(spec.offset, spec.limit, precise).is_ok());
+                let end_incl = spec.offset + (spec.limit as u64) - 1;
+                prop_assert_eq!(spec.offset / ONE_MIB, end_incl / ONE_MIB);
+                prev_end = spec.offset + (spec.limit as u64);
+                covered.mark_range_done(spec.offset, spec.limit as u64);
+            }
+            for gap in bm.missing_ranges() {
+                prop_assert!(covered.contains_range(gap.start, gap.len()));
+            }
+        }
+
+        #[test]
+        fn bitmap_range_coalesce_and_complement(
+            total_size in 0u64..100_000,
+            ops in proptest::collection::vec((0u64..105_000, 0u64..20_000), 0..50),
+        ) {
+            let mut a = ChunkBitmap::new(total_size);
+            for (off, len) in ops {
+                a.mark_range_done(off, len);
+            }
+
+            for w in a.ranges().windows(2) {
+                prop_assert!(w[0].start < w[0].end);
+                prop_assert!(w[0].end < w[1].start);
+            }
+            if let Some(last) = a.ranges().last() {
+                prop_assert!(last.end <= total_size);
+            }
+            let missing_sum: u64 = a.missing_ranges().iter().map(|r| r.len()).sum();
+            prop_assert!(a.completed_bytes() <= total_size);
+            prop_assert_eq!(a.completed_bytes() + missing_sum, total_size);
+            prop_assert_eq!(a.is_complete(), a.completed_bytes() == total_size);
+        }
+
+        #[test]
+        fn bitmap_compact_roundtrip(
+            total_size in 0u64..65_536,
+            ops in proptest::collection::vec((0u64..65_536, 0u64..8192), 0..20),
+            junk in proptest::collection::vec(any::<u8>(), 0..128),
+        ) {
+            let mut bm = ChunkBitmap::new(total_size);
+            for (off, len) in ops {
+                bm.mark_range_done(off, len);
+            }
+            let compact = bm.to_compact_bytes();
+            let decoded = ChunkBitmap::from_compact_bytes(total_size, &compact).expect("decode compact");
+            prop_assert_eq!(&bm, &decoded);
+
+            // Arbitrary junk must never panic
+            let _ = ChunkBitmap::from_compact_bytes(total_size, &junk);
+        }
+    }
+}

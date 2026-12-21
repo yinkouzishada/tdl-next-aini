@@ -1,0 +1,191 @@
+use async_trait::async_trait;
+use grammers_tl_types as tl;
+
+use super::{GrammersBackend, tag_flood_dc};
+use crate::cdn::convert_tl_hashes;
+use crate::chunk::{validate_download_chunk, validate_upload_request};
+use crate::error::{ProtocolError, require_rpc_success};
+use crate::takeout::wrap_with_takeout;
+use crate::traits::MediaPool;
+use crate::types::{
+    CdnRedirectInfo, DownloadChunk, FileLocation, LaneLease, MediaPoolMetrics, TakeoutSessionId,
+};
+
+impl GrammersBackend {
+    fn needs_config_refresh_for_lane(&self, dc_id: i32, home_dc: i32) -> bool {
+        let refreshed = self.is_config_refreshed();
+        if self.test_dc_key.is_some() && !refreshed {
+            return true;
+        }
+        if dc_id == home_dc {
+            return false;
+        }
+        if !self.session.has_dc_endpoint(dc_id, self.config.use_ipv6) {
+            return true;
+        }
+        self.config.prefer_media_only
+            && !refreshed
+            && !self
+                .session
+                .dc_endpoint_table()
+                .preferred_media_addr(dc_id, self.config.use_ipv6)
+                .is_some_and(|(_, is_media)| is_media)
+    }
+}
+
+#[async_trait]
+impl MediaPool for GrammersBackend {
+    async fn acquire_lane(&self, dc_id: i32) -> Result<LaneLease, ProtocolError> {
+        let home_dc = self.session.home_dc_id();
+        self.refresh_dc_config_if(|| self.needs_config_refresh_for_lane(dc_id, home_dc))
+            .await
+            .map_err(|e| tag_flood_dc(e, home_dc))?;
+        self.lane_pool.acquire_lane(dc_id).await
+    }
+
+    async fn get_file_chunk(
+        &self,
+        lease: &LaneLease,
+        location: &FileLocation,
+        offset: u64,
+        limit: i32,
+        precise: bool,
+        cdn_supported: bool,
+        takeout_id: Option<TakeoutSessionId>,
+    ) -> Result<DownloadChunk, ProtocolError> {
+        let spec = validate_download_chunk(offset, limit, precise)?;
+        let req = spec.get_file_request(location, cdn_supported)?;
+
+        let resp = match takeout_id {
+            Some(tid) => {
+                self.lane_pool
+                    .invoke_on_lease(lease, &wrap_with_takeout(tid, req))
+                    .await?
+            }
+            None => self.lane_pool.invoke_on_lease(lease, &req).await?,
+        };
+
+        match resp {
+            tl::enums::upload::File::File(f) => Ok(DownloadChunk {
+                offset,
+                bytes: f.bytes,
+                mtime: f.mtime,
+            }),
+            tl::enums::upload::File::CdnRedirect(r) => {
+                let key: [u8; 32] = r.encryption_key.try_into().map_err(|_| {
+                    ProtocolError::ProtocolViolation(
+                        "invalid CDN encryption_key length".to_string(),
+                    )
+                })?;
+                let iv: [u8; 16] = r.encryption_iv.try_into().map_err(|_| {
+                    ProtocolError::ProtocolViolation("invalid CDN encryption_iv length".to_string())
+                })?;
+                Err(ProtocolError::CdnRedirect(Box::new(CdnRedirectInfo {
+                    dc_id: r.dc_id,
+                    file_token: r.file_token,
+                    encryption_key: key,
+                    encryption_iv: iv,
+                    file_hashes: convert_tl_hashes(r.file_hashes),
+                    location: Some(location.clone()),
+                    takeout_id,
+                })))
+            }
+        }
+    }
+
+    async fn get_cdn_file_chunk(
+        &self,
+        redirect: &CdnRedirectInfo,
+        master_dc_id: i32,
+        offset: u64,
+        limit: i32,
+        precise: bool,
+    ) -> Result<DownloadChunk, ProtocolError> {
+        let spec = validate_download_chunk(offset, limit, precise)?;
+        let home_dc = self.session.home_dc_id();
+        self.ensure_home_ready()
+            .await
+            .map_err(|e| tag_flood_dc(e, home_dc))?;
+        let endpoint = || {
+            self.session
+                .dc_endpoint_table()
+                .cdn_addr(redirect.dc_id, self.config.use_ipv6)
+        };
+        let missing = || {
+            self.missing_cdn_dcs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        };
+        self.refresh_dc_config_if(|| {
+            (self.test_dc_key.is_some() && !self.is_config_refreshed())
+                || (master_dc_id != home_dc
+                    && !self
+                        .session
+                        .has_dc_endpoint(master_dc_id, self.config.use_ipv6))
+                || (endpoint().is_none() && !missing().contains(&redirect.dc_id))
+        })
+        .await
+        .map_err(|e| tag_flood_dc(e, home_dc))?;
+
+        let mut cdn_addr = endpoint();
+        if cdn_addr.is_none() && !missing().contains(&redirect.dc_id) {
+            // A concurrent refresh may have supplied the address while we waited.
+            let _guard = self.config_refresh_lock.lock().await;
+            cdn_addr = endpoint();
+            if cdn_addr.is_none() {
+                missing().insert(redirect.dc_id);
+            }
+        }
+        self.cdn_client
+            .fetch_cdn_chunk_with_fallback(
+                &self.main,
+                &self.lane_pool,
+                home_dc,
+                redirect,
+                master_dc_id,
+                cdn_addr,
+                spec,
+            )
+            .await
+    }
+
+    async fn save_file_part(
+        &self,
+        lease: &LaneLease,
+        file_id: i64,
+        part_index: i32,
+        bytes: Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        validate_upload_request(part_index, None, bytes.len())?;
+        let req = tl::functions::upload::SaveFilePart {
+            file_id,
+            file_part: part_index,
+            bytes,
+        };
+        let saved = self.lane_pool.invoke_on_lease(lease, &req).await?;
+        require_rpc_success("upload.saveFilePart", saved)
+    }
+
+    async fn save_big_file_part(
+        &self,
+        lease: &LaneLease,
+        file_id: i64,
+        part_index: i32,
+        total_parts: i32,
+        bytes: Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        validate_upload_request(part_index, Some(total_parts), bytes.len())?;
+        let req = tl::functions::upload::SaveBigFilePart {
+            file_id,
+            file_part: part_index,
+            file_total_parts: total_parts,
+            bytes,
+        };
+        let saved = self.lane_pool.invoke_on_lease(lease, &req).await?;
+        require_rpc_success("upload.saveBigFilePart", saved)
+    }
+
+    async fn pool_metrics(&self) -> MediaPoolMetrics {
+        self.lane_pool.metrics()
+    }
+}

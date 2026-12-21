@@ -1,0 +1,152 @@
+//! Checksums for staged download ranges. Keep these in the bitmap transaction, using
+//! task-scoped metadata so existing databases and legacy partial downloads still work.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+use rusqlite::{Connection, params};
+use tdl_core::{ChunkBitmap, TransferId};
+use tdl_protocol::{MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS};
+
+use crate::writer::ChunkDoneUpdate;
+use crate::{StorageError, StorageHandle, open_regular_file_nofollow};
+
+pub(crate) fn valid_chunk_len(len: u64) -> bool {
+    (1..=MAX_DOWNLOAD_CHUNK_SIZE as u64).contains(&len)
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChunkCheck {
+    offset: u64,
+    len: u64,
+    crc32: u32,
+}
+
+impl ChunkDoneUpdate {
+    pub(crate) fn check(&self) -> Option<ChunkCheck> {
+        self.chunk_crc32.map(|crc32| ChunkCheck {
+            offset: self.offset,
+            len: self.len,
+            crc32,
+        })
+    }
+}
+
+pub(crate) fn save(
+    tx: &Connection,
+    id: TransferId,
+    checks: &[ChunkCheck],
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(crate::writer::APP_METADATA_UPSERT_SQL)?;
+    for check in checks {
+        // Fixed-width offsets give sequential reads even when workers finished out of order.
+        let key = format!("download_crc:{id}:{:016x}", check.offset);
+        let value = serde_json::to_string(check)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        stmt.execute(params![key, value, now_ms])
+            .and_then(crate::writer::require_one_row)?;
+    }
+    Ok(())
+}
+
+fn bounds(id: TransferId) -> [String; 2] {
+    [format!("download_crc:{id}:"), format!("download_crc:{id};")]
+}
+
+pub(crate) fn clear(tx: &Connection, id: TransferId) -> rusqlite::Result<()> {
+    let keys = bounds(id);
+    tx.prepare_cached("DELETE FROM app_metadata WHERE key >= ?1 AND key < ?2;")?
+        .execute(keys.each_ref())?;
+    // An empty range is valid. A skipped deletion must roll back the new bitmap.
+    if tx
+        .prepare_cached("SELECT 1 FROM app_metadata WHERE key >= ?1 AND key < ?2;")?
+        .exists(keys)?
+    {
+        return Err(rusqlite::Error::StatementChangedRows(0));
+    }
+    Ok(())
+}
+
+fn load(conn: &Connection, id: TransferId) -> Result<Vec<ChunkCheck>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT value_json FROM app_metadata WHERE key >= ?1 AND key < ?2 ORDER BY key;",
+    )?;
+    let mut rows = stmt.query(bounds(id))?;
+    let mut checks = Vec::new();
+    while let Some(row) = rows.next()? {
+        let check: ChunkCheck = serde_json::from_str(
+            row.get_ref(0)?
+                .as_str()
+                .map_err(|e| StorageError::DatabaseCorrupted(e.to_string()))?,
+        )
+        .map_err(|e| StorageError::DatabaseCorrupted(e.to_string()))?;
+        if checks.len() == MAX_PLANNED_CHUNKS || !valid_chunk_len(check.len) {
+            return Err(StorageError::DatabaseCorrupted(
+                "invalid download chunk checksum range".into(),
+            ));
+        }
+        checks.push(check);
+    }
+    Ok(checks)
+}
+
+impl StorageHandle {
+    /// Verify the recorded chunks of an idle download before reusing its bytes. Older
+    /// ranges without a checksum keep their length and header validation.
+    pub async fn verify_download_chunks(
+        &self,
+        id: TransferId,
+        path: PathBuf,
+        bitmap: ChunkBitmap,
+    ) -> Result<ChunkBitmap, StorageError> {
+        let checks = self
+            .inner
+            .read_pool
+            .query(move |conn| load(conn, id))
+            .await?;
+        if checks.is_empty() {
+            return Ok(bitmap);
+        }
+        // Do not tie up a SQLite reader while scanning the staging file.
+        tokio::task::spawn_blocking(move || {
+            let (mut file, _) = open_regular_file_nofollow(&path)?;
+            let mut buf = Vec::new();
+            let mut damaged = ChunkBitmap::new(bitmap.total_size());
+            let mut pos = 0;
+            for check in checks {
+                let ChunkCheck { offset, len, crc32 } = check;
+                if len > bitmap.total_size().saturating_sub(offset)
+                    || !bitmap.contains_range(offset, len)
+                {
+                    continue;
+                }
+                if pos != offset {
+                    file.seek(SeekFrom::Start(offset))?;
+                }
+                buf.resize(len as usize, 0);
+                file.read_exact(&mut buf)?;
+                pos = offset + len;
+                if crc32fast::hash(&buf) != crc32 {
+                    damaged.mark_range_done(offset, len);
+                }
+            }
+            if damaged.ranges().is_empty() {
+                return Ok(bitmap);
+            }
+            for gap in bitmap.missing_ranges() {
+                damaged.mark_range_done(gap.start, gap.len());
+            }
+            let mut valid = ChunkBitmap::new(bitmap.total_size());
+            for range in damaged.missing_ranges() {
+                valid.mark_range_done(range.start, range.len());
+            }
+            Ok(valid)
+        })
+        .await
+        .map_err(|e| StorageError::Io(format!("download verification task failed: {e}")))?
+    }
+}

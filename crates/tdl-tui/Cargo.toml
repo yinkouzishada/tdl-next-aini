@@ -1,0 +1,32 @@
+[package]
+name = "tdl-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Fullscreen terminal UI (Ratatui + Crossterm) over the transfer engine for TDL Next."
+
+[lints]
+workspace = true
+
+[dependencies]
+tdl-core.workspace = true
+tdl-protocol.workspace = true
+tdl-storage.workspace = true
+tdl-engine.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+thiserror.workspace = true
+zeroize.workspace = true
+qrcode.workspace = true
+
+[dev-dependencies]
+tdl-testkit.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "pty_restore"
+harness = false

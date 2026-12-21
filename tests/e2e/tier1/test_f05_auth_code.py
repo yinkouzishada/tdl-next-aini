@@ -1,0 +1,123 @@
+"""Feature F05 (Tier 1): Auth via phone/SMS code (`-T code`, `--code` alias) + 2FA."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+from harness.mock_dc_client import FaultRule, MultiDcMockCluster
+from helpers_cluster import authenticated_cluster, login
+from helpers_pty import finish_login, login_terminal
+from helpers_state import assert_no_secrets_in_tree
+
+if TYPE_CHECKING:
+    from conftest import Sandbox
+    from harness.cli import TdlRunner
+
+pytestmark = pytest.mark.tier1
+
+
+def test_f05_t1_login_type_code_happy_path(tdl_bin: Path, sandbox: Sandbox) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.require_2fa = False
+        cluster.state.expected_phone_code = "12345"
+
+        with login_terminal(tdl_bin, sandbox, cluster, "code") as pty_sess:
+            pty_sess.read_until(re.compile(r"phone", re.IGNORECASE), timeout=15.0)
+            pty_sess.drain(idle_ms=50.0, max_s=0.3)
+            pty_sess.send("+8613858528382\r")
+
+            pty_sess.read_until(re.compile(r"code", re.IGNORECASE), timeout=15.0)
+            pty_sess.drain(idle_ms=50.0, max_s=0.3)
+            pty_sess.send("12345\r")
+
+            output = finish_login(pty_sess, 0)
+
+        assert "mockuser" in output or "1001" in output
+        assert len(cluster.state.authorized_keys) >= 1
+        assert "auth.signIn" in cluster.state.rpc_names
+
+
+def test_f05_t1_login_deprecated_code_flag_alias(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.state.require_2fa = False
+        login(
+            runner, cluster, phone="+8613858528382", extra_args=["--code"], pty=True
+        ).assert_ok()
+        assert len(cluster.state.authorized_keys) >= 1
+        assert "auth.signIn" in cluster.state.rpc_names
+
+
+def test_f05_t1_login_code_with_2fa_srp_password(
+    runner: TdlRunner, sandbox: Sandbox
+) -> None:
+    secret_2fa = "super-secret-2fa"
+    with MultiDcMockCluster() as cluster:
+        cluster.state.require_2fa = True
+        cluster.state.expected_password = secret_2fa
+        output = (
+            login(
+                runner,
+                cluster,
+                phone="+8613858528382",
+                password=secret_2fa,
+                pty=True,
+            )
+            .assert_ok()
+            .stdout
+        )
+        rpcs = cluster.state.rpc_names
+        assert "auth.signIn" in rpcs
+        assert "account.getPassword" in rpcs
+        assert "auth.checkPassword" in rpcs
+        assert len(cluster.state.authorized_keys) >= 1
+        assert secret_2fa not in output
+        assert_no_secrets_in_tree(sandbox.root, [secret_2fa])
+
+
+def test_f05_t1_login_code_persists_session_across_commands(
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with authenticated_cluster(runner, pty=True) as (cluster, env):
+        send_code_before = cluster.state.rpc_names.count("auth.sendCode")
+        assert send_code_before >= 1
+
+        acct_res = runner.run(["account", "ls", "--json"], env=env).assert_ok()
+        parsed_acct = acct_res.json()
+        assert parsed_acct is not None
+
+        chat_res = runner.run(["chat", "ls", "-o", "json"], env=env).assert_ok()
+        assert chat_res.json() is not None
+
+        send_code_after = cluster.state.rpc_names.count("auth.sendCode")
+        assert send_code_after == send_code_before
+
+
+def test_f05_t1_login_code_handles_phone_migrate_redirect(
+    runner: TdlRunner,
+    sandbox: Sandbox,
+) -> None:
+    with MultiDcMockCluster() as cluster:
+        cluster.faults.add_rule(
+            FaultRule(
+                rpc_name="auth.sendCode",
+                action="rpc_error",
+                error_code=303,
+                error_message="PHONE_MIGRATE_2",
+                dc_id=1,
+                remaining=1,
+            )
+        )
+
+        login(runner, cluster, phone="+8613858528382", pty=True).assert_ok()
+        send_dcs = [e.dc_id for e in cluster.state.rpc_calls("auth.sendCode")]
+        sign_dcs = [e.dc_id for e in cluster.state.rpc_calls("auth.signIn")]
+        assert 1 in send_dcs
+        assert 2 in send_dcs
+        assert 2 in sign_dcs

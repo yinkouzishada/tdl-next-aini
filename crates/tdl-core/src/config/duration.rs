@@ -1,0 +1,100 @@
+//! Go-style duration parsing (`5m`, `1h30m`, `200ms`, `1.5s`).
+
+use std::time::Duration;
+
+use crate::error::CoreError;
+
+/// Parses a non-negative Go-style duration string (`"0"`, `"5m"`, `"1h30m"`, `"200ms"`, `"1.5s"`).
+pub fn parse_go_duration(raw: &str) -> Result<Duration, CoreError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "empty duration string".to_string(),
+        ));
+    }
+    let s = if let Some(rest) = s.strip_prefix('+') {
+        rest
+    } else if s.starts_with('-') {
+        return Err(CoreError::InvalidConfig(format!(
+            "duration cannot be negative: '{raw}'"
+        )));
+    } else {
+        s
+    };
+
+    if s.is_empty() {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid duration '{raw}'"
+        )));
+    }
+
+    if s == "0" {
+        return Ok(Duration::ZERO);
+    }
+
+    let mut total_ns: u128 = 0;
+    let mut rest = s;
+
+    while !rest.is_empty() {
+        // Parse integer or decimal magnitude
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .ok_or_else(|| CoreError::InvalidConfig(format!("missing unit in duration '{raw}'")))?;
+        if num_end == 0 {
+            return Err(CoreError::InvalidConfig(format!(
+                "invalid duration syntax '{raw}'"
+            )));
+        }
+        let num_str = &rest[..num_end];
+        if num_str == "." || num_str.bytes().filter(|&b| b == b'.').count() > 1 {
+            return Err(CoreError::InvalidConfig(format!(
+                "invalid numeric magnitude '{num_str}' in duration '{raw}'"
+            )));
+        }
+        rest = &rest[num_end..];
+
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+
+        let unit_ns: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3_600 * 1_000_000_000,
+            _ => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "unknown unit '{unit}' in duration '{raw}'"
+                )));
+            }
+        };
+
+        total_ns = scale_decimal_ns(num_str, unit_ns)
+            .and_then(|segment| total_ns.checked_add(segment))
+            .ok_or_else(|| CoreError::InvalidConfig(format!("duration overflow in '{raw}'")))?;
+    }
+
+    let secs = u64::try_from(total_ns / 1_000_000_000)
+        .map_err(|_| CoreError::InvalidConfig(format!("duration too large: '{raw}'")))?;
+    let nanos = (total_ns % 1_000_000_000) as u32;
+    Ok(Duration::new(secs, nanos))
+}
+
+fn scale_decimal_ns(num_str: &str, unit_ns: u128) -> Option<u128> {
+    let (int_part, frac_part) = num_str.split_once('.').unwrap_or((num_str, ""));
+    let whole: u128 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().ok()?
+    };
+    // Fold right to left so fractional digits can contribute whole nanoseconds
+    // even when the unit is not a power of ten.
+    let frac_ns = frac_part.bytes().rev().fold(0, |ns, digit| {
+        (ns + u128::from(digit - b'0') * unit_ns) / 10
+    });
+    whole.checked_mul(unit_ns)?.checked_add(frac_ns)
+}

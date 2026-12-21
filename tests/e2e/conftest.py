@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import contextlib
+import locale
+import os
+import sys
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from harness.cli import TdlRunner
+from harness.mock_dc_client import shutdown_mock_dc_pool
+
+E2E_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = E2E_ROOT.parent.parent
+
+_BLOCKED_LIVE_KEY = pytest.StashKey[list[str]]()
+
+
+def _detect_utf8_locale() -> str:
+    prev = locale.setlocale(locale.LC_CTYPE)
+    try:
+        for candidate in ("C.UTF-8", "en_US.UTF-8", "UTF-8"):
+            try:
+                locale.setlocale(locale.LC_CTYPE, candidate)
+            except locale.Error:
+                continue
+            return candidate
+    finally:
+        with contextlib.suppress(locale.Error):
+            locale.setlocale(locale.LC_CTYPE, prev)
+    return "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+
+
+UTF8_LOCALE = _detect_utf8_locale()
+
+# Host variables that change what tdln (or a crate it uses) does: proxy discovery,
+# colour and terminal-size detection, log filtering, and GitHub API auth for `update`.
+# A test that needs one passes it explicitly.
+_HOST_ENV_STRIPPED = frozenset(
+    {
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "CI",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "COLORFGBG",
+        "COLORTERM",
+        "FORCE_COLOR",
+        "COLUMNS",
+        "LINES",
+        "RUST_LOG",
+        "GITHUB_TOKEN",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Sandbox:
+    root: Path
+    home: Path
+    xdg_config: Path
+    xdg_data: Path
+    xdg_state: Path
+    xdg_cache: Path
+    workdir: Path
+
+    @classmethod
+    def create(cls, base: Path) -> Sandbox:
+        home = base / "home"
+        xdg_config = base / "xdg_config"
+        xdg_data = base / "xdg_data"
+        xdg_state = base / "xdg_state"
+        xdg_cache = base / "xdg_cache"
+        workdir = base / "workdir"
+        for p in (home, xdg_config, xdg_data, xdg_state, xdg_cache, workdir):
+            p.mkdir(parents=True, exist_ok=True)
+        return cls(
+            root=base,
+            home=home,
+            xdg_config=xdg_config,
+            xdg_data=xdg_data,
+            xdg_state=xdg_state,
+            xdg_cache=xdg_cache,
+            workdir=workdir,
+        )
+
+    def env(
+        self,
+        extra: Mapping[str, str] | None = None,
+        *,
+        hermetic: bool = True,
+    ) -> dict[str, str]:
+        """Return the environment for a `tdln` run inside this sandbox.
+
+        A hermetic environment (the default) drops every `TDLN_*`/`TDL_*` and host
+        variable that changes tdln's behaviour, keeps secrets in the encrypted file
+        vault instead of the OS keychain (`TDLN_DISABLE_KEYRING=1`), and turns off
+        system proxy discovery and the daily new-release check (`CI` is dropped, so
+        PTY runs would otherwise ask GitHub), so a run behaves the same on a developer
+        machine as on headless CI. A test that exercises the OS keyring, proxy
+        discovery or the update notice overrides those variables in `extra`. Live tests pass `hermetic=False`
+        to keep the host's account, keyring and proxy settings.
+        """
+        env = os.environ.copy()
+        if hermetic:
+            for k in list(env.keys()):
+                if k.startswith(("TDLN_", "TDL_")) or k in _HOST_ENV_STRIPPED:
+                    del env[k]
+            env["TDLN_DISABLE_KEYRING"] = "1"
+            env["TDLN_NO_SYSTEM_PROXY"] = "1"
+            env["TDLN_NO_UPDATE_CHECK"] = "1"
+        env.update(
+            {
+                "HOME": str(self.home),
+                "XDG_CONFIG_HOME": str(self.xdg_config),
+                "XDG_DATA_HOME": str(self.xdg_data),
+                "XDG_STATE_HOME": str(self.xdg_state),
+                "XDG_CACHE_HOME": str(self.xdg_cache),
+                "NO_COLOR": "1",
+                "TERM": "xterm-256color",
+                "LC_ALL": UTF8_LOCALE,
+                "LANG": UTF8_LOCALE,
+            }
+        )
+        if extra:
+            env.update(extra)
+        return env
+
+
+@pytest.fixture
+def sandbox(tmp_path: Path) -> Sandbox:
+    return Sandbox.create(tmp_path)
+
+
+# ELF, Mach-O (thin and universal, both byte orders) and PE executables.
+_NATIVE_EXECUTABLE_MAGIC = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"MZ",
+)
+
+
+def _resolve_rust_binary(var: str, bin_name: str) -> Path:
+    explicit = os.environ.get(var)
+    exe_name = f"{bin_name}.exe" if os.name == "nt" else bin_name
+    candidates = (
+        [Path(explicit).expanduser().resolve()]
+        if explicit
+        else [REPO_ROOT / "target" / kind / exe_name for kind in ("debug", "release")]
+    )
+    for path in candidates:
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            continue
+        # Self-update tests must copy the binary itself, never a wrapper pointing back to the build.
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        if not head.startswith(_NATIVE_EXECUTABLE_MAGIC):
+            pytest.fail(
+                f"{var}={str(path)!r} is not a compiled executable (starts with {head!r}); "
+                f"point it at the {bin_name} binary itself, not a wrapper script"
+            )
+        return path
+
+    if explicit:
+        pytest.fail(f"{var}={explicit!r} does not exist or is not executable")
+    pytest.fail(
+        f"{var} is not set and no binary was found at "
+        f"{candidates[0]} or {candidates[1]}. "
+        f"Build it (`cargo build --bin {bin_name}`) or set {var}=/path/to/{bin_name}."
+    )
+
+
+@pytest.fixture(scope="session")
+def tdl_bin() -> Path:
+    return _resolve_rust_binary("TDLN_BIN", "tdln")
+
+
+@pytest.fixture(scope="session")
+def tdl_mock_dc_bin() -> Path:
+    return _resolve_rust_binary("TDLN_MOCK_DC_BIN", "tdl-mock-dc")
+
+
+@pytest.fixture
+def runner(tdl_bin: Path, sandbox: Sandbox) -> Iterator[TdlRunner]:
+    with TdlRunner(tdl_bin, sandbox) as runner:
+        yield runner
+
+
+@pytest.hookimpl
+def pytest_configure(config: pytest.Config) -> None:
+    config.stash[_BLOCKED_LIVE_KEY] = []
+
+
+@pytest.hookimpl
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    del session, exitstatus
+    shutdown_mock_dc_pool()
+
+
+@pytest.hookimpl
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    if "live_telegram" in item.keywords:
+        live_enabled = os.environ.get("TDLN_LIVE_TESTS") == "1"
+        has_creds = bool(os.environ.get("TDLN_API_ID")) and bool(
+            os.environ.get("TDLN_API_HASH")
+        )
+        if not (live_enabled and has_creds):
+            blocked = item.config.stash.get(_BLOCKED_LIVE_KEY, None)
+            if blocked is not None:
+                blocked.append(item.nodeid)
+            pytest.skip(
+                "Not Run / Blocked: set TDLN_LIVE_TESTS=1, TDLN_API_ID, and "
+                "TDLN_API_HASH to run live Telegram tests"
+            )
+
+
+@pytest.hookimpl
+def pytest_terminal_summary(
+    terminalreporter: pytest.TerminalReporter,
+    exitstatus: int,
+    config: pytest.Config,
+) -> None:
+    del exitstatus
+    blocked = config.stash.get(_BLOCKED_LIVE_KEY, [])
+    if blocked:
+        terminalreporter.write_sep(
+            "-",
+            f"LIVE_TELEGRAM: Not Run / Blocked ({len(blocked)} test(s))",
+        )

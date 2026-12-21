@@ -1,0 +1,50 @@
+[package]
+name = "tdl-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "TDL Next modern CLI, inline progress UI, and fullscreen TUI launcher"
+
+[lints]
+workspace = true
+
+[features]
+default = ["tui", "serve"]
+tui = ["dep:tdl-tui"]
+serve = ["dep:tdl-serve"]
+
+[[bin]]
+name = "tdln"
+path = "src/main.rs"
+
+[dependencies]
+tdl-core.workspace = true
+tdl-protocol.workspace = true
+tdl-storage.workspace = true
+tdl-engine.workspace = true
+tdl-serve = { workspace = true, optional = true }
+tdl-tui = { workspace = true, optional = true }
+
+clap.workspace = true
+clap_complete.workspace = true
+crossterm.workspace = true
+terminal_size.workspace = true
+qrcode.workspace = true
+
+tokio = { workspace = true, features = ["signal"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["param"] }
+
+[dev-dependencies]
+tdl-testkit.workspace = true
+tempfile.workspace = true

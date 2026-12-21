@@ -1,0 +1,590 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tdl_core::TransferId;
+use tdl_storage::{decode_path, encode_path};
+
+use crate::CancelToken;
+use crate::disk::{move_file_checked, rename_noreplace};
+use crate::engine::EngineHandle;
+use crate::error::EngineError;
+use crate::services::file_identity::FileIdentity;
+
+const JOURNAL_PREFIX: &str = "upload_rm_recovery:";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Journal {
+    source: String,
+    quarantine: String,
+    identity: FileIdentity,
+}
+
+/// An unresolved source can be rediscovered as a different batch after the
+/// other album members have been removed. Keep its exact confirmed identity.
+pub(super) async fn pending_sources(
+    engine: &EngineHandle,
+    recover: bool,
+    cancel: &CancelToken,
+) -> Result<HashMap<PathBuf, Vec<FileIdentity>>, EngineError> {
+    let _lock = if recover {
+        Some(acquire_lock(engine, cancel).await?)
+    } else {
+        None
+    };
+    let mut pending = HashMap::<PathBuf, Vec<FileIdentity>>::new();
+    let entries = engine
+        .storage()
+        .list_app_metadata_prefix(JOURNAL_PREFIX)
+        .await?;
+    for (key, raw) in entries {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        let mut candidate = None;
+        let recovered = async {
+            let journal: Journal = serde_json::from_str(&raw).map_err(|e| {
+                EngineError::Io(format!("invalid upload removal journal '{key}': {e}"))
+            })?;
+            let source = decode_path(&journal.source)?;
+            if journal.identity.sha256.is_some() {
+                candidate = Some((source.clone(), journal.identity));
+            }
+            if !recover {
+                return Ok(());
+            }
+            let quarantine = decode_path(&journal.quarantine)?;
+            tokio::task::spawn_blocking(move || {
+                recover_entry(&source, &quarantine, &journal.identity)
+            })
+            .await
+            .map_err(|e| EngineError::Io(format!("upload removal recovery task panicked: {e}")))?
+        }
+        .await;
+        match recovered {
+            Ok(()) if recover => {
+                engine.storage().delete_app_metadata(&key).await?;
+                continue;
+            }
+            Ok(()) => {}
+            Err(err) => {
+                tracing::warn!(key, %err, "preserving unresolved upload removal journal");
+            }
+        }
+        if let Some((path, identity)) = candidate {
+            pending.entry(path).or_default().push(identity);
+        }
+    }
+    Ok(pending)
+}
+
+pub(super) struct Removal<'a> {
+    pub(super) source: &'a Path,
+    pub(super) display_path: &'a Path,
+    pub(super) identity: FileIdentity,
+}
+
+pub(super) async fn remove_batch(
+    engine: &EngineHandle,
+    files: Vec<Removal<'_>>,
+    removed: &mut Vec<PathBuf>,
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    // Delivery is already recorded. Honor cancellation while waiting, then
+    // finish journaling the whole batch before removing any of its members.
+    let _lock = acquire_lock(engine, cancel).await?;
+    let mut entries = Vec::with_capacity(files.len());
+    let mut pending = Vec::with_capacity(files.len());
+    for file in files {
+        let quarantine = quarantine_path(file.source);
+        let journal = Journal {
+            source: encode_path(file.source),
+            quarantine: encode_path(&quarantine),
+            identity: file.identity,
+        };
+        let raw = serde_json::to_string(&journal)
+            .map_err(|e| EngineError::Io(format!("serialize upload removal journal: {e}")))?;
+        let key = format!("{JOURNAL_PREFIX}{}", TransferId::new());
+        entries.push((key.clone(), raw));
+        pending.push((key, file, quarantine));
+    }
+    // A retry discovers a different album as soon as one source disappears.
+    // Journal the complete authorized set before renaming the first file.
+    engine
+        .storage()
+        .save_app_metadata_batch(entries, tdl_core::now_unix_ms())
+        .await?;
+    for (key, file, quarantine) in pending {
+        let source = file.source.to_owned();
+        let identity = file.identity;
+        let result =
+            tokio::task::spawn_blocking(move || execute_removal(&source, &quarantine, &identity))
+                .await
+                .map_err(|e| {
+                    EngineError::Io(format!("upload source removal task panicked: {e}"))
+                })??;
+        engine.storage().delete_app_metadata(&key).await?;
+        match result {
+            RemovalOutcome::Removed => removed.push(file.display_path.to_owned()),
+            RemovalOutcome::Missing => {}
+            RemovalOutcome::Restored => {
+                return Err(EngineError::UnsafePath(format!(
+                    "upload source '{}' changed after upload; refusing to remove it",
+                    file.display_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn acquire_lock(
+    engine: &EngineHandle,
+    cancel: &CancelToken,
+) -> Result<std::fs::File, EngineError> {
+    let dir = &engine.config().app.data_dir;
+    tdl_storage::ensure_secure_dir(dir)?;
+    let path = dir.join("upload-rm.lock");
+    let file = tdl_storage::open_secure_rw(&path)?;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(EngineError::Canceled),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                }
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(EngineError::from_io_with_path(
+                    path.display().to_string(),
+                    err,
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalOutcome {
+    Removed,
+    Missing,
+    Restored,
+}
+
+fn execute_removal(
+    source: &Path,
+    quarantine: &Path,
+    identity: &FileIdentity,
+) -> Result<RemovalOutcome, EngineError> {
+    match rename_source(source, quarantine) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RemovalOutcome::Missing);
+        }
+        Err(err) => {
+            return Err(EngineError::from_io_with_path(
+                source.display().to_string(),
+                err,
+            ));
+        }
+    }
+    let remove = || {
+        let meta = std::fs::symlink_metadata(quarantine)
+            .map_err(|e| EngineError::from_io_with_path(quarantine.display().to_string(), e))?;
+        if !meta.is_file() || !identity.matches(quarantine, &meta)? {
+            return Ok(false);
+        }
+        remove_quarantined(quarantine)?;
+        Ok(true)
+    };
+    match remove() {
+        Ok(true) => Ok(RemovalOutcome::Removed),
+        Ok(false) => {
+            restore_source(quarantine, source)?;
+            Ok(RemovalOutcome::Restored)
+        }
+        Err(err) => Err(restore_after_error(source, quarantine, err)),
+    }
+}
+
+fn restore_after_error(source: &Path, quarantine: &Path, err: EngineError) -> EngineError {
+    match restore_source(quarantine, source) {
+        Ok(()) => err,
+        Err(restore) => EngineError::Io(format!(
+            "{err}; restoring '{}' from '{}' also failed: {restore}",
+            source.display(),
+            quarantine.display()
+        )),
+    }
+}
+
+fn remove_quarantined(path: &Path) -> Result<(), EngineError> {
+    #[cfg(windows)]
+    clear_windows_readonly(path)?;
+    std::fs::remove_file(path)
+        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))
+}
+
+fn recover_entry(
+    source: &Path,
+    quarantine: &Path,
+    identity: &FileIdentity,
+) -> Result<(), EngineError> {
+    if let Some(meta) = entry_metadata(quarantine)? {
+        if meta.file_type().is_symlink() {
+            return Err(EngineError::UnsafePath(format!(
+                "refusing to recover symlink quarantine '{}'",
+                quarantine.display()
+            )));
+        }
+        if meta.is_file() && identity.matches(quarantine, &meta)? {
+            return remove_quarantined(quarantine);
+        }
+        if meta.is_file() && meta.len() == 0 && identity.size > 0 {
+            // The no-replace fallback reserved this name before moving the source.
+            remove_quarantined(quarantine)?;
+        } else if entry_metadata(source)?.is_some() {
+            return Err(EngineError::UnsafePath(format!(
+                "upload source '{}' and changed quarantine '{}' both exist; manual recovery required",
+                source.display(),
+                quarantine.display()
+            )));
+        } else {
+            return restore_source(quarantine, source);
+        }
+    }
+
+    // Interrupted before the rename, with or without a reserved placeholder.
+    if let Some(meta) = entry_metadata(source)?
+        && meta.is_file()
+        && identity.matches(source, &meta)?
+    {
+        execute_removal(source, quarantine, identity)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn clear_windows_readonly(path: &Path) -> Result<(), EngineError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(EngineError::UnsafePath(format!(
+            "refusing to change permissions on symlink quarantine '{}'",
+            path.display()
+        )));
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows requires clearing the read-only attribute before deletion"
+        )]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)
+            .map_err(|e| EngineError::from_io_with_path(path.display().to_string(), e))?;
+    }
+    Ok(())
+}
+
+fn quarantine_path(source: &Path) -> PathBuf {
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!(
+        ".tdln-rm-{}.tmp",
+        TransferId::new().as_uuid().simple()
+    ))
+}
+
+fn rename_source(source: &Path, quarantine: &Path) -> std::io::Result<()> {
+    match rename_noreplace(source, quarantine) {
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            // Reserve the fallback name only after the journal is durable.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(quarantine)?;
+            if let Err(err) = std::fs::rename(source, quarantine) {
+                if let Err(cleanup) = std::fs::remove_file(quarantine)
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    // Keep the journal even when the source itself was already missing.
+                    return Err(std::io::Error::other(format!(
+                        "{err}; removing reserved placeholder '{}' also failed: {cleanup}",
+                        quarantine.display()
+                    )));
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn restore_source(quarantine: &Path, source: &Path) -> Result<(), EngineError> {
+    move_file_checked(quarantine, source, false, || {
+        format!(
+            "refusing to overwrite '{}' while restoring upload source",
+            source.display()
+        )
+    })
+}
+
+fn entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, EngineError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(EngineError::from_io_with_path(
+            path.display().to_string(),
+            err,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::discover::{DiscoveredFile, collect_upload_files};
+    use super::*;
+    use crate::services::ExtensionFilter;
+
+    fn discover(path: &Path) -> DiscoveredFile {
+        let mut file = collect_upload_files(&[path.to_path_buf()], &ExtensionFilter::All)
+            .expect("discover")
+            .pop()
+            .expect("file");
+        file.identity
+            .fingerprint(&file.canon_path, None, None)
+            .expect("fingerprint");
+        file
+    }
+
+    #[test]
+    fn recursive_upload_ignores_the_actual_quarantine_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let quarantine = quarantine_path(&dir.path().join("source.bin"));
+        std::fs::write(&quarantine, b"pending removal").expect("write");
+        let ordinary = dir.path().join("regular.tmp");
+        std::fs::write(&ordinary, b"ordinary").expect("write");
+        let files = collect_upload_files(&[dir.path().to_owned()], &ExtensionFilter::All)
+            .expect("discover");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, ordinary);
+        assert_eq!(discover(&quarantine).path, quarantine);
+    }
+
+    #[test]
+    fn an_interrupted_identity_read_is_not_a_confirmed_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source.bin");
+        std::fs::write(&path, b"confirmed").expect("write");
+        let file = discover(&path);
+        let meta = std::fs::metadata(&path).expect("stat");
+        std::fs::rename(&path, dir.path().join("moved.bin")).expect("move after stat");
+        assert!(file.identity.matches(&path, &meta).is_err());
+    }
+
+    #[test]
+    fn removal_deletes_the_confirmed_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("remove"),
+            RemovalOutcome::Removed
+        );
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn removal_restores_a_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write original");
+        let file = discover(&source);
+        std::fs::write(&source, b"replacement").expect("write replacement");
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("restore"),
+            RemovalOutcome::Restored
+        );
+        assert_eq!(std::fs::read(&source).expect("read source"), b"replacement");
+        assert!(!quarantine.exists());
+    }
+
+    #[test]
+    fn removal_restores_same_length_edit_with_restored_mtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"first").expect("write first");
+        let file = discover(&source);
+        let saved = std::fs::FileTimes::new().set_modified(
+            std::fs::metadata(&source)
+                .expect("meta")
+                .modified()
+                .expect("mtime"),
+        );
+        std::fs::write(&source, b"other").expect("rewrite in place");
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .expect("open")
+            .set_times(saved)
+            .expect("restore mtime");
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("restore"),
+            RemovalOutcome::Restored
+        );
+        assert_eq!(std::fs::read(&source).expect("read source"), b"other");
+        assert!(!quarantine.exists());
+    }
+
+    #[test]
+    fn cleanup_failure_restores_bytes_without_overwriting_a_new_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&quarantine, b"original").expect("quarantine");
+        std::fs::write(&source, b"replacement").expect("new source");
+        let rollback =
+            || restore_after_error(&source, &quarantine, EngineError::Io("read failed".into()));
+        let message = rollback().to_string();
+        assert!(message.contains("read failed") && message.contains("also failed"));
+        assert_eq!(std::fs::read(&source).expect("new source"), b"replacement");
+        assert_eq!(std::fs::read(&quarantine).expect("old source"), b"original");
+
+        std::fs::remove_file(&source).expect("free original name");
+        assert!(matches!(rollback(), EngineError::Io(msg) if msg == "read failed"));
+        assert_eq!(std::fs::read(&source).expect("restored"), b"original");
+        assert!(!quarantine.exists());
+    }
+
+    #[test]
+    fn recovery_completes_a_journal_written_before_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn recovery_cleans_a_windows_placeholder_before_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        std::fs::write(&quarantine, b"").expect("write placeholder");
+        let file = discover(&source);
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn missing_source_does_not_get_replaced_by_an_empty_placeholder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        std::fs::write(&quarantine, b"").expect("placeholder");
+        let file = discover(&source);
+        std::fs::rename(&source, dir.path().join("moved.bin")).expect("move");
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[test]
+    fn recovery_legacy_journal_preserves_bytes() {
+        for moved in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source = dir.path().join("source.bin");
+            let q = dir.path().join("q");
+            std::fs::write(&source, b"unsent").expect("write");
+            let mut legacy = discover(&source).identity;
+            // Journals persisted before content digests existed carry no fingerprint.
+            legacy.sha256 = None;
+            if moved {
+                std::fs::rename(&source, &q).expect("simulate interrupted rename");
+            }
+            recover_entry(&source, &q, &legacy).expect("recover");
+            assert_eq!(std::fs::read(&source).expect("source kept"), b"unsent");
+            assert!(!q.exists());
+        }
+    }
+
+    #[test]
+    fn recovery_finishes_an_interrupted_removal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert!(!source.exists() && !quarantine.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removal_and_recovery_clear_windows_readonly_attributes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let mut permissions = std::fs::metadata(&source).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&source, permissions).expect("set readonly");
+        let file = discover(&source);
+        assert_eq!(
+            execute_removal(&source, &quarantine, &file.identity).expect("remove"),
+            RemovalOutcome::Removed
+        );
+
+        let recovery_source = dir.path().join("recovery.bin");
+        let recovery_quarantine = dir.path().join("recovery-quarantine.tmp");
+        std::fs::write(&recovery_source, b"original").expect("write recovery");
+        let recovery_file = discover(&recovery_source);
+        std::fs::rename(&recovery_source, &recovery_quarantine).expect("rename recovery");
+        let mut permissions = std::fs::metadata(&recovery_quarantine)
+            .expect("quarantine metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&recovery_quarantine, permissions)
+            .expect("set quarantine readonly");
+        recover_entry(
+            &recovery_source,
+            &recovery_quarantine,
+            &recovery_file.identity,
+        )
+        .expect("recover readonly quarantine");
+        assert!(!recovery_source.exists() && !recovery_quarantine.exists());
+    }
+
+    #[test]
+    fn recovery_preserves_a_new_file_at_the_source_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.bin");
+        let quarantine = dir.path().join("quarantine.tmp");
+        std::fs::write(&source, b"original").expect("write");
+        let file = discover(&source);
+        std::fs::rename(&source, &quarantine).expect("simulate interrupted rename");
+        std::fs::write(&source, b"replacement").expect("write replacement");
+        recover_entry(&source, &quarantine, &file.identity).expect("recover");
+        assert_eq!(std::fs::read(&source).expect("read source"), b"replacement");
+        assert!(!quarantine.exists());
+    }
+}

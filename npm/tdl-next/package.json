@@ -1,0 +1,46 @@
+{
+  "name": "tdl-next",
+  "version": "0.2.4",
+  "description": "A fast, resumable Telegram downloader, uploader and exporter, written in Rust.",
+  "keywords": [
+    "telegram",
+    "tdln",
+    "tdl-next",
+    "mtproto",
+    "downloader",
+    "uploader",
+    "cli",
+    "tui",
+    "rust"
+  ],
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/beautifulrem/tdl-next#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/beautifulrem/tdl-next.git"
+  },
+  "bugs": {
+    "url": "https://github.com/beautifulrem/tdl-next/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "tdln": "bin/tdln.js",
+    "tdl-next": "bin/tdln.js"
+  },
+  "files": [
+    "bin/",
+    "skills/",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "optionalDependencies": {
+    "tdl-next-darwin-arm64": "0.2.4",
+    "tdl-next-darwin-x64": "0.2.4",
+    "tdl-next-linux-x64-gnu": "0.2.4",
+    "tdl-next-linux-arm64-gnu": "0.2.4",
+    "tdl-next-windows-x64": "0.2.4"
+  }
+}

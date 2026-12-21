@@ -1,0 +1,186 @@
+name: npm-publish
+
+# Publishes the 5 platform packages + the `tdl-next` launcher to npmjs.org from the
+# assets of an existing stable GitHub Release, using npm trusted publishing (GitHub OIDC).
+# No npm token is stored anywhere.
+#
+# - release.yml dispatches this workflow ONLY after stable `vX.Y.Z` tag releases (never for
+#   rolling `nightly` or `vX.Y.Z-*` pre-releases), so this file is always the top-level
+#   workflow npm sees. Configure it as the trusted publisher (workflow `npm-publish.yml`)
+#   on every package; see docs/releasing.md.
+# - Run it manually to backfill or retry a stable release:
+#   `gh workflow run npm-publish.yml --ref main -f tag=v0.1.6`
+#
+# Versions already on the registry are skipped, so re-runs are safe.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stable release tag to publish (e.g. v0.1.6; pre-releases are rejected)"
+        required: true
+        type: string
+      dry_run:
+        description: "Stage and run `npm publish --dry-run` without uploading"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  # All stable versions share the same registry dist-tags.
+  group: ${{ inputs.dry_run && format('npm-preview-{0}', github.run_id) || 'npm-publish' }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  publish:
+    name: Publish npm packages (${{ inputs.tag }})
+    runs-on: ubuntu-24.04
+    env:
+      # Publish platform packages before the launcher that depends on them.
+      PUBLISH_PACKAGES: >-
+        tdl-next-darwin-arm64 tdl-next-darwin-x64 tdl-next-linux-x64-gnu
+        tdl-next-linux-arm64-gnu tdl-next-windows-x64 tdl-next
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          # No registry-url: publishing authenticates via npm trusted publishing (OIDC) only.
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
+        run: npm install -g npm@11 && npm --version
+
+      - name: Validate stable release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::'$TAG' is not a stable vMAJOR.MINOR.PATCH tag (pre-releases are never published to npm)"
+            exit 1
+          fi
+          RELEASE_FLAGS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
+          if [[ "$RELEASE_FLAGS" != "false false" ]]; then
+            echo "::error::Refusing to publish '$TAG' to npm (isDraft/isPrerelease = $RELEASE_FLAGS)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Check out packaging files from the verified release
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Download and verify release assets
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          launcher="$(jq -er '.bin["tdl-next"]' npm/tdl-next/package.json)"
+          case "$launcher" in
+            bin/tdln.js) prefix=tdln ;;
+            bin/tdl.js) prefix=tdl ;;
+            *) echo "::error::Unknown launcher for $TAG"; exit 1 ;;
+          esac
+          echo "launcher=$launcher" >> "$GITHUB_OUTPUT"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "${prefix}_*"
+          cd dist
+          ls -la
+          sha256sum -c "${prefix}_checksums.txt"
+
+      - name: Stage packages and smoke-test the launcher
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          LAUNCHER: ${{ steps.assets.outputs.launcher }}
+        run: |
+          set -euo pipefail
+          python3 scripts/stage-npm.py --version "$TAG" --artifacts-dir dist --out-dir npm_stage
+          mkdir -p npm_stage/tdl-next/node_modules
+          cp -R npm_stage/tdl-next-linux-x64-gnu npm_stage/tdl-next/node_modules/
+          cmp "npm/tdl-next/$LAUNCHER" "npm_stage/tdl-next/$LAUNCHER"
+          OUT="$(node "npm_stage/tdl-next/$LAUNCHER" version --json)"
+          echo "$OUT"
+          jq -e --arg version "$VERSION" '.version == $version' <<<"$OUT"
+          rm -rf npm_stage/tdl-next/node_modules
+
+      - name: Upload staged packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages-${{ inputs.tag }}
+          path: npm_stage/
+          if-no-files-found: error
+
+      - name: Publish to npmjs.org
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          for pkg in $PUBLISH_PACKAGES; do
+            if [[ "$(npm view "$pkg@$VERSION" version --prefer-online 2>/dev/null || true)" == "$VERSION" ]]; then
+              echo "$pkg@$VERSION is already published; skipping."
+              continue
+            fi
+            # A retry can encounter different latest versions across packages.
+            latest="$(npm view "$pkg" dist-tags.latest --prefer-online)"
+            if [[ ! "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Unable to verify the stable latest version for $pkg"
+              exit 1
+            fi
+            if [[ "$VERSION" == "$latest" ]]; then
+              echo "$pkg@$VERSION is already latest; skipping."
+              continue
+            fi
+            args=(--access public)
+            if [[ "$DRY_RUN" == "true" ]]; then args+=(--dry-run); fi
+            # Leave the tag implicit for new releases to keep npm's downgrade check.
+            if printf '%s\n%s\n' "$VERSION" "$latest" | sort -V -C; then
+              args+=(--tag backfill)
+            fi
+            echo "Publishing $pkg@$VERSION (current latest: $latest)..."
+            # Trusted publishing authenticates via OIDC and adds provenance automatically.
+            if ! out="$(npm publish "./npm_stage/$pkg" "${args[@]}" 2>&1)"; then
+              echo "$out"
+              # `npm view` can lag a fresh publish by minutes; the registry is authoritative.
+              if grep -q "cannot publish over the previously published version" <<<"$out"; then
+                echo "$pkg@$VERSION is already on the registry; skipping."
+                continue
+              fi
+              exit 1
+            fi
+            echo "$out"
+          done
+
+      - name: Verify registry state
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          # New versions can take several minutes to appear ("Your package is being
+          # processed"), so poll with one shared 10-minute budget for all packages.
+          deadline=$(( $(date +%s) + 600 ))
+          for pkg in $PUBLISH_PACKAGES; do
+            until [[ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" == "$VERSION" ]]; do
+              if (( $(date +%s) >= deadline )); then
+                echo "::error::$pkg@$VERSION not visible on the registry after 10 minutes"
+                exit 1
+              fi
+              sleep 15
+            done
+            echo "ok $pkg@$VERSION"
+          done
+          npm view tdl-next dist-tags

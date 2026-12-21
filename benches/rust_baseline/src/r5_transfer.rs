@@ -1,0 +1,483 @@
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest as _, Sha256};
+use tdl_core::{AppConfig, Namespace, TransferState};
+use tdl_engine::{EngineConfig, EngineHandle, KernelUploadRequest};
+use tdl_protocol::{BackendConfig, GrammersBackend, MtprotoBackend, ProxyConfig};
+use tdl_storage::{SecretBackendMode, SecretStore, StorageHandle, StorageOptions};
+use tdl_testkit::MockTelegramCluster;
+use tempfile::tempdir;
+use tokio::task::JoinSet;
+
+use crate::bench_backend::{
+    BenchInMemBackend, bench_download_request, default_ns, deterministic_byte, fill_deterministic,
+    open_bench_engine, seed_checked_file, sha256_file_stream, transfer_dirs,
+};
+use crate::parity_scenarios::{
+    BenchOutput, measure_batch_downloads, run_batch_dl, run_serve_ranges,
+};
+
+pub async fn run_r5_transfer_scenario(
+    scenario: &str,
+    iters: usize,
+) -> Result<Option<BenchOutput>, Box<dyn std::error::Error>> {
+    let direct = |size| run_mtproto_dl(scenario, size, ProxyConfig::Direct, iters);
+    let out = match scenario {
+        "S8b_mid_range_16x256kib" => {
+            run_serve_ranges(scenario, 16 << 20, 256 << 10, 16, iters, true).await
+        }
+        "R5_1a_mtproto_1mib" => direct(1 << 20).await,
+        "R5_1a_mtproto_16mib" => direct(16 << 20).await,
+        "R5_1a_mtproto_64mib" => direct(64 << 20).await,
+        "R5_1a_mtproto_256mib" => direct(256 << 20).await,
+        "R5_1b_dl_1gib" => run_large_inmem_dl(scenario, 1u64 << 30, 4, iters, true).await,
+        "R5_1b_ul_1gib" => run_large_inmem_ul(scenario, 1u64 << 30, 4, iters).await,
+        "R5_1c_dl_4gib" => run_large_inmem_dl(scenario, 4u64 << 30, 8, iters, false).await,
+        "R5_2a_small_50x64kib" => run_batch_dl(scenario, 50, 64 * 1024, 4, 2, iters, true).await,
+        "R5_2b_small_100x64kib" => run_batch_dl(scenario, 100, 64 * 1024, 4, 4, iters, true).await,
+        "R5_2c_small_100x128kib" => {
+            run_batch_dl(scenario, 100, 128 * 1024, 4, 8, iters, true).await
+        }
+        "R5_3_mixed_sizes" => run_mixed_sizes(scenario, iters).await,
+        "R5_4a_multi_dc" => run_multi_dc(scenario, iters).await,
+        "R5_4b_multi_ns" => run_multi_ns(scenario, iters).await,
+        _ => return Ok(None),
+    };
+    out.map(Some)
+}
+
+pub(crate) async fn open_mtproto_engine_in(
+    cluster: &MockTelegramCluster,
+    state_dir: &Path,
+    mut app: AppConfig,
+    proxy: ProxyConfig,
+    progress_emit_interval: Option<Duration>,
+) -> Result<(EngineHandle, Arc<GrammersBackend>), Box<dyn std::error::Error>> {
+    app.data_dir = state_dir.to_path_buf();
+    let storage = StorageHandle::open(StorageOptions::in_data_dir(state_dir)).await?;
+    let secrets = SecretStore::open(state_dir, SecretBackendMode::EncryptedFileOnly)?;
+    let backend = Arc::new(
+        GrammersBackend::connect(
+            cluster.build_client_session(),
+            BackendConfig {
+                max_lanes_per_dc: app.pool_size,
+                proxy,
+                ..BackendConfig::default()
+            },
+        )
+        .await?,
+    );
+    let mut cfg = EngineConfig::from_app_config(app)?;
+    if let Some(interval) = progress_emit_interval {
+        cfg.disk.progress_emit_interval = interval;
+    }
+    let engine = EngineHandle::open(
+        cfg,
+        storage,
+        secrets,
+        Arc::clone(&backend) as Arc<dyn MtprotoBackend>,
+        Arc::clone(&backend) as Arc<dyn tdl_protocol::MediaPool>,
+    )
+    .await?;
+    Ok((engine, backend))
+}
+
+pub(crate) async fn setup_mtproto_engine(
+    cluster: &MockTelegramCluster,
+    app: AppConfig,
+    proxy: ProxyConfig,
+) -> Result<(tempfile::TempDir, EngineHandle, Arc<GrammersBackend>), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let state_dir = tmp.path().join("state");
+    let (engine, backend) = open_mtproto_engine_in(cluster, &state_dir, app, proxy, None).await?;
+    Ok((tmp, engine, backend))
+}
+
+pub(crate) async fn run_mtproto_dl(
+    scenario: &str,
+    size: u64,
+    proxy: ProxyConfig,
+    iters: usize,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    let (file_id, seed, prefix) = match proxy {
+        ProxyConfig::Direct => (91_000 + size as i64, 0x5c, "mtp"),
+        _ => (52_001, 0x73, "proxy"),
+    };
+    let cluster = MockTelegramCluster::start().await;
+    let (loc, expected_hash) = seed_checked_file(&cluster, file_id, size, seed).await;
+    let app = AppConfig {
+        threads: 4,
+        pool_size: 4,
+        limit: 2,
+        ..AppConfig::default()
+    };
+    let extra = serde_json::json!({ "threads": app.threads, "pool_size": app.pool_size });
+    let (tmp, engine, backend) = setup_mtproto_engine(&cluster, app, proxy).await?;
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir)?;
+
+    let mut total_ns = 0u128;
+    for i in 0..iters {
+        let iter_start = Instant::now();
+        let res = engine
+            .run_download(
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("{prefix}_{i}.bin"),
+                    size,
+                    loc.clone(),
+                ),
+                engine.cancel_token(),
+            )
+            .await?;
+        total_ns += iter_start.elapsed().as_nanos();
+        assert_eq!(res.total_bytes, size);
+        let got_hash = sha256_file_stream(&res.destination)?;
+        assert_eq!(got_hash, expected_hash);
+        std::fs::remove_file(&res.destination)?;
+    }
+
+    engine.shutdown().await?;
+    backend.shutdown().await;
+
+    Ok(BenchOutput {
+        bytes_per_op: size,
+        extra,
+        ..BenchOutput::measured(scenario, iters, total_ns)
+    })
+}
+
+async fn run_large_inmem_dl(
+    scenario: &str,
+    size: u64,
+    threads: usize,
+    iters: usize,
+    full_sha256_verify: bool,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let (state_dir, out_dir) = transfer_dirs(tmp.path())?;
+
+    let backend = Arc::new(BenchInMemBackend::new(size));
+    let engine = open_bench_engine(
+        &state_dir,
+        AppConfig {
+            threads,
+            limit: 1,
+            ..AppConfig::default()
+        },
+        Arc::clone(&backend),
+    )
+    .await?;
+
+    let expected_full_hash =
+        full_sha256_verify.then(|| crate::bench_backend::sha256_deterministic_stream(size));
+    let mut total_ns = 0u128;
+    for i in 0..iters {
+        let iter_start = Instant::now();
+        let res = engine
+            .run_download(
+                bench_download_request(
+                    out_dir.clone(),
+                    format!("large_{i}.bin"),
+                    size,
+                    backend.doc_location((i + 1) as i64),
+                ),
+                engine.cancel_token(),
+            )
+            .await?;
+        total_ns += iter_start.elapsed().as_nanos();
+        assert_eq!(res.total_bytes, size);
+        let task = engine
+            .get_task(res.task_id)
+            .await?
+            .ok_or("missing persisted task")?;
+        assert_eq!(task.state, TransferState::Completed);
+        assert!(task.bitmap.is_complete(), "ChunkBitmap must be complete");
+        assert_eq!(task.bitmap.completed_bytes(), size);
+
+        if let Some(expected) = expected_full_hash {
+            let got_hash = sha256_file_stream(&res.destination)?;
+            assert_eq!(got_hash, expected);
+        } else {
+            use std::io::Read;
+            let mut f = File::open(&res.destination)?;
+            let mut sample = [0u8; 4096];
+            f.read_exact(&mut sample)?;
+            for (idx, &b) in sample.iter().enumerate() {
+                assert_eq!(b, deterministic_byte(idx as u64));
+            }
+            if size > u64::from(u32::MAX) {
+                let boundary = u64::from(u32::MAX) - 1024;
+                let mut boundary_buf = [0u8; 1025];
+                f.seek(SeekFrom::Start(boundary))?;
+                f.read_exact(&mut boundary_buf)?;
+                for (idx, &b) in boundary_buf.iter().enumerate() {
+                    assert_eq!(b, deterministic_byte(boundary + idx as u64));
+                }
+            }
+            let tail_off = size - 4096;
+            f.seek(SeekFrom::Start(tail_off))?;
+            f.read_exact(&mut sample)?;
+            for (idx, &b) in sample.iter().enumerate() {
+                assert_eq!(b, deterministic_byte(tail_off + idx as u64));
+            }
+        }
+        std::fs::remove_file(&res.destination)?;
+    }
+    engine.shutdown().await?;
+
+    Ok(BenchOutput {
+        bytes_per_op: size,
+        extra: serde_json::json!({ "threads": threads, "full_sha256": full_sha256_verify }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
+    })
+}
+
+async fn run_large_inmem_ul(
+    scenario: &str,
+    size: u64,
+    threads: usize,
+    iters: usize,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let state_dir = tmp.path().join("state");
+    let src_path = tmp.path().join("upload_1gib.bin");
+    {
+        let mut f = File::create(&src_path)?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut off = 0u64;
+        while off < size {
+            let chunk = (size - off).min(buf.len() as u64) as usize;
+            fill_deterministic(&mut buf[..chunk], off);
+            f.write_all(&buf[..chunk])?;
+            off += chunk as u64;
+        }
+        f.sync_all()?;
+    }
+
+    let backend = Arc::new(BenchInMemBackend::new(size));
+    let engine = open_bench_engine(
+        &state_dir,
+        AppConfig {
+            threads,
+            limit: 1,
+            ..AppConfig::default()
+        },
+        Arc::clone(&backend),
+    )
+    .await?;
+
+    let start = Instant::now();
+    for _ in 0..iters {
+        let uploaded = engine
+            .run_upload(
+                KernelUploadRequest {
+                    task_id: None,
+                    namespace: default_ns(),
+                    source_path: src_path.clone(),
+                    upload_name: "upload_1gib.bin".to_string(),
+                    mime_type: "application/octet-stream".to_string(),
+                    is_photo: false,
+                    caption: String::new(),
+                    restart: true,
+                    pause_on_cancel: true,
+                },
+                engine.cancel_token(),
+            )
+            .await?;
+        assert_eq!(uploaded.total_bytes, size);
+    }
+    let elapsed = start.elapsed();
+    assert!(backend.uploaded_bytes() >= size * iters as u64);
+    assert!(backend.uploaded_parts() > 0);
+    engine.shutdown().await?;
+    std::fs::remove_file(&src_path)?;
+
+    Ok(BenchOutput {
+        bytes_per_op: size,
+        extra: serde_json::json!({ "threads": threads, "parts_uploaded": backend.uploaded_parts() }),
+        ..BenchOutput::measured(scenario, iters, elapsed.as_nanos())
+    })
+}
+
+async fn run_mixed_sizes(
+    scenario: &str,
+    iters: usize,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    let mut specs: Vec<(u64, String)> = Vec::new();
+    for i in 0..20 {
+        specs.push((32 * 1024, format!("tiny_{i:02}.bin")));
+    }
+    for i in 0..8 {
+        specs.push((4 << 20, format!("med_{i:02}.bin")));
+    }
+    for i in 0..2 {
+        specs.push(((64 << 20) + (123 << 10), format!("big_{i:02}.bin")));
+    }
+    let total_bytes: u64 = specs.iter().map(|(s, _)| *s).sum();
+
+    let total_ns = measure_batch_downloads(
+        BenchInMemBackend::new(0),
+        &specs,
+        AppConfig {
+            threads: 4,
+            limit: 4,
+            ..AppConfig::default()
+        },
+        None,
+        iters,
+    )
+    .await?;
+
+    Ok(BenchOutput {
+        bytes_per_op: total_bytes,
+        ops_per_iter: specs.len() as u64,
+        extra: serde_json::json!({ "files": specs.len() }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
+    })
+}
+
+async fn run_multi_dc(
+    scenario: &str,
+    iters: usize,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    const SIZE: u64 = 16 << 20;
+    let cluster = MockTelegramCluster::start().await;
+    let payload = MockTelegramCluster::deterministic_bytes(SIZE as usize, 0x71);
+    let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
+    let loc_dc1 = cluster.seed_file(50_001, payload.clone()).await;
+    let loc_dc2 = cluster.seed_file(50_002, payload).await.with_dc_id(2);
+
+    let (tmp, engine, backend) = setup_mtproto_engine(
+        &cluster,
+        AppConfig {
+            threads: 4,
+            pool_size: 4,
+            limit: 4,
+            ..AppConfig::default()
+        },
+        ProxyConfig::Direct,
+    )
+    .await?;
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir)?;
+
+    let mut total_ns = 0u128;
+    for i in 0..iters {
+        let iter_start = Instant::now();
+        let mut set = JoinSet::new();
+        for (idx, loc) in [loc_dc1.clone(), loc_dc2.clone()].into_iter().enumerate() {
+            let eng = engine.clone();
+            let dir = out_dir.clone();
+            let name = format!("dc_{i}_{idx}.bin");
+            set.spawn(async move {
+                eng.run_download(
+                    bench_download_request(dir, name, SIZE, loc),
+                    eng.cancel_token(),
+                )
+                .await
+            });
+        }
+        let mut finished = Vec::with_capacity(2);
+        while let Some(res) = set.join_next().await {
+            finished.push(res??);
+        }
+        total_ns += iter_start.elapsed().as_nanos();
+        for dl in finished {
+            assert_eq!(sha256_file_stream(&dl.destination)?, expected_hash);
+            std::fs::remove_file(&dl.destination)?;
+        }
+    }
+
+    let m1 = cluster.dc1_media.metrics().await;
+    let m2 = cluster.dc2_media.metrics().await;
+    assert!(m1.is_media_only && !m1.distinct_session_ids.is_empty());
+    assert!(m2.is_media_only && !m2.distinct_session_ids.is_empty());
+
+    engine.shutdown().await?;
+    backend.shutdown().await;
+
+    Ok(BenchOutput {
+        bytes_per_op: SIZE * 2,
+        ops_per_iter: 2,
+        extra: serde_json::json!({
+            "dc1_media_sessions": m1.distinct_session_ids.len(),
+            "dc2_media_sessions": m2.distinct_session_ids.len(),
+        }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
+    })
+}
+
+async fn run_multi_ns(
+    scenario: &str,
+    iters: usize,
+) -> Result<BenchOutput, Box<dyn std::error::Error>> {
+    const SIZE: u64 = 16 << 20;
+    let cluster = MockTelegramCluster::start().await;
+    let (loc, expected_hash) = seed_checked_file(&cluster, 51_001, SIZE, 0x72).await;
+    let namespaces = ["ns_a", "ns_b", "ns_c"];
+
+    let mut handles = Vec::new();
+    for ns_name in namespaces {
+        let h = setup_mtproto_engine(
+            &cluster,
+            AppConfig {
+                namespace: Namespace::new(ns_name)?,
+                threads: 4,
+                pool_size: 2,
+                limit: 2,
+                ..AppConfig::default()
+            },
+            ProxyConfig::Direct,
+        )
+        .await?;
+        handles.push((ns_name, h));
+    }
+
+    for (_, (tmp, _, _)) in &handles {
+        std::fs::create_dir_all(tmp.path().join("out"))?;
+    }
+
+    let mut total_ns = 0u128;
+    for i in 0..iters {
+        let iter_start = Instant::now();
+        let mut set = JoinSet::new();
+        for (ns_name, (tmp, eng, _)) in &handles {
+            let eng = eng.clone();
+            let dir = tmp.path().join("out");
+            let ns = Namespace::new(ns_name)?;
+            let l = loc.clone();
+            let name = format!("{ns_name}_{i}.bin");
+            set.spawn(async move {
+                let mut req = bench_download_request(dir, name, SIZE, l);
+                req.namespace = ns;
+                eng.run_download(req, eng.cancel_token()).await
+            });
+        }
+        let mut finished = Vec::with_capacity(namespaces.len());
+        while let Some(res) = set.join_next().await {
+            finished.push(res??);
+        }
+        total_ns += iter_start.elapsed().as_nanos();
+        for dl in finished {
+            assert_eq!(sha256_file_stream(&dl.destination)?, expected_hash);
+            std::fs::remove_file(&dl.destination)?;
+        }
+    }
+
+    for (_, (_, eng, backend)) in handles {
+        eng.shutdown().await?;
+        backend.shutdown().await;
+    }
+
+    Ok(BenchOutput {
+        bytes_per_op: SIZE * namespaces.len() as u64,
+        ops_per_iter: namespaces.len() as u64,
+        extra: serde_json::json!({ "namespaces": namespaces.len() }),
+        ..BenchOutput::measured(scenario, iters, total_ns)
+    })
+}

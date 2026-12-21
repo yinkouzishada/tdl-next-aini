@@ -1,0 +1,475 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tdl_core::{Namespace, TransferId, TransferKind, TransferState, TransferTask};
+use tdl_protocol::AppConfigHints;
+use tokio::sync::broadcast;
+
+const MAX_IDLE_TASK_SNAPSHOTS: usize = 256;
+
+const fn is_finished_task_state(state: TransferState) -> bool {
+    state.is_terminal() || matches!(state, TransferState::Failed)
+}
+
+/// Finished or paused: nothing updates the snapshot until the task runs again, so only the most
+/// recent [`MAX_IDLE_TASK_SNAPSHOTS`] such snapshots are kept.
+const fn is_idle_task_state(state: TransferState) -> bool {
+    is_finished_task_state(state) || matches!(state, TransferState::Paused)
+}
+
+/// Rejects out-of-order transfer updates when reconciling progress and snapshots.
+/// At equal timestamps, a full snapshot or state change can resume a paused or
+/// failed task, but a delayed progress event cannot. Terminal states win either way.
+pub fn is_stale_transfer_update(
+    existing_ms: i64,
+    existing_state: TransferState,
+    incoming_ms: i64,
+    incoming_state: TransferState,
+    progress_only: bool,
+) -> bool {
+    if existing_ms != incoming_ms {
+        return existing_ms > incoming_ms;
+    }
+    (existing_state.is_terminal() && !incoming_state.is_terminal())
+        || (progress_only && is_idle_task_state(existing_state) && incoming_state.is_active())
+}
+
+/// The latest snapshot of a task and when its progress was last broadcast.
+#[derive(Debug)]
+struct CachedTask {
+    snapshot: TaskProgressSnapshot,
+    /// `None` once the task finishes, so its next progress (after a restart) is sent at once.
+    last_sent: Option<Instant>,
+    /// Whether a progress update was coalesced since the last broadcast for this task.
+    pending: bool,
+}
+
+#[derive(Debug, Default)]
+struct TaskSnapshotCache {
+    entries: HashMap<TransferId, CachedTask>,
+    idle_order: VecDeque<TransferId>,
+}
+
+impl TaskSnapshotCache {
+    fn record_idle(&mut self, task_id: TransferId) {
+        self.clear_idle(task_id);
+        self.idle_order.push_back(task_id);
+        while self.idle_order.len() > MAX_IDLE_TASK_SNAPSHOTS {
+            let Some(evicted_id) = self.idle_order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&evicted_id)
+                .is_some_and(|cached| is_idle_task_state(cached.snapshot.state))
+            {
+                self.entries.remove(&evicted_id);
+            }
+        }
+    }
+
+    fn clear_idle(&mut self, task_id: TransferId) {
+        if let Some(pos) = self.idle_order.iter().position(|id| *id == task_id) {
+            self.idle_order.remove(pos);
+        }
+    }
+}
+
+/// Classification of rate-limit wait events emitted by the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RateLimitKind {
+    FloodWait,
+    FloodPremiumWait,
+    SlowmodeWait,
+    TakeoutInitDelay,
+}
+
+/// Severity level for diagnostic log notices emitted on [`EngineEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NoticeLevel {
+    Info,
+    Warn,
+}
+
+/// Active rate-limit cooldown snapshot for a DC or peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcCooldownInfo {
+    pub dc_id: Option<i32>,
+    pub peer_id: Option<i64>,
+    pub kind: RateLimitKind,
+    pub until_ms: i64,
+    pub remaining_seconds: u64,
+}
+
+/// Coalesced per-task progress snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskProgressSnapshot {
+    pub task_id: TransferId,
+    pub namespace: Namespace,
+    pub kind: TransferKind,
+    pub state: TransferState,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub chunks_done: u64,
+    pub total_chunks: u64,
+    pub bytes_per_sec: u64,
+    pub eta_seconds: Option<u64>,
+    pub active_workers: usize,
+    pub target_workers: usize,
+    pub updated_at_ms: i64,
+}
+
+impl TaskProgressSnapshot {
+    /// Clears inactive telemetry and reconciles known or observed sizes on completion.
+    pub fn normalize_for_state(&mut self) {
+        if self.state == TransferState::Completed {
+            if self.total_bytes > 0 {
+                self.bytes_done = self.total_bytes;
+            } else if self.bytes_done > 0 {
+                self.total_bytes = self.bytes_done;
+            }
+        }
+        if self.state != TransferState::Running {
+            self.bytes_per_sec = 0;
+            self.eta_seconds = None;
+            self.active_workers = 0;
+        }
+        if !self.state.is_active() {
+            self.target_workers = 0;
+        }
+    }
+
+    /// Builds an initial zeroed [`TransferState::Queued`] snapshot for a newly added task.
+    pub fn queued(
+        task_id: TransferId,
+        namespace: Namespace,
+        kind: TransferKind,
+        total_bytes: u64,
+        updated_at_ms: i64,
+    ) -> Self {
+        Self {
+            task_id,
+            namespace,
+            kind,
+            state: TransferState::Queued,
+            bytes_done: 0,
+            total_bytes,
+            chunks_done: 0,
+            total_chunks: 0,
+            bytes_per_sec: 0,
+            eta_seconds: None,
+            active_workers: 0,
+            target_workers: 0,
+            updated_at_ms,
+        }
+    }
+}
+
+/// Point-in-time DC lane pool & cooldown telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcPoolTelemetry {
+    pub total_lanes: usize,
+    pub total_in_flight: usize,
+    pub lanes_per_dc: HashMap<i32, usize>,
+    pub media_only_dcs: Vec<i32>,
+    pub active_cooldowns: Vec<DcCooldownInfo>,
+    pub app_hints: AppConfigHints,
+}
+
+fn serialize_opt_path_display<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(p) => serializer.serialize_some(&p.display().to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Typed domain events broadcast by the headless transfer engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineEvent {
+    TaskAdded {
+        task_id: TransferId,
+        namespace: Namespace,
+        kind: TransferKind,
+        total_bytes: u64,
+        #[serde(serialize_with = "serialize_opt_path_display")]
+        destination: Option<PathBuf>,
+    },
+    TaskStateChanged {
+        task_id: TransferId,
+        from: Option<TransferState>,
+        to: TransferState,
+        reason: Option<String>,
+        at_ms: i64,
+    },
+    /// The staged file was published under a different name.
+    TaskDestinationChanged {
+        task_id: TransferId,
+        namespace: Namespace,
+        #[serde(serialize_with = "serialize_opt_path_display")]
+        destination: Option<PathBuf>,
+    },
+    TransferProgress(TaskProgressSnapshot),
+    RateLimitWait {
+        task_id: Option<TransferId>,
+        dc_id: Option<i32>,
+        peer_id: Option<i64>,
+        wait_seconds: u32,
+        premium: bool,
+        kind: RateLimitKind,
+        until_ms: i64,
+    },
+    LogNotice {
+        level: NoticeLevel,
+        task_id: Option<TransferId>,
+        message: String,
+    },
+    Error {
+        task_id: Option<TransferId>,
+        message: String,
+        retryable: bool,
+    },
+}
+
+/// Pull-based snapshot returned by `EngineHandle::snapshot()` for UI lag recovery.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub tasks: Vec<TaskProgressSnapshot>,
+    pub pool: DcPoolTelemetry,
+}
+
+/// Bounded broadcast bus with per-task coalesced progress throttling and snapshot recovery.
+#[derive(Debug, Clone)]
+pub struct EngineEventBus {
+    tx: broadcast::Sender<EngineEvent>,
+    tasks: Arc<Mutex<TaskSnapshotCache>>,
+    emit_interval: Duration,
+}
+
+impl EngineEventBus {
+    /// Creates a new bounded event bus with `capacity` and coalescing `emit_interval`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` exceeds `usize::MAX / 2`, per [`broadcast::Sender::new`].
+    pub fn new(capacity: usize, emit_interval: Duration) -> Self {
+        Self {
+            tx: broadcast::Sender::new(capacity.max(16)),
+            tasks: Arc::new(Mutex::new(TaskSnapshotCache::default())),
+            emit_interval,
+        }
+    }
+
+    /// Subscribes a consumer to the bounded `EngineEvent` broadcast channel.
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.tx.subscribe()
+    }
+
+    /// A committed claim starts a new attempt, even for an ID already cached.
+    /// An ordinary duplicate TaskAdded notification carries no such guarantee.
+    pub(crate) fn begin_attempt(
+        &self,
+        task: &TransferTask,
+        previous_state: TransferState,
+        total_bytes: u64,
+        destination: Option<PathBuf>,
+    ) {
+        let mut snapshot = TaskProgressSnapshot::queued(
+            task.id,
+            task.namespace.clone(),
+            task.kind,
+            total_bytes,
+            task.updated_at_ms,
+        );
+        snapshot.state = TransferState::Running;
+        snapshot.bytes_done = task.bitmap.completed_bytes();
+        let mut cache = self.lock_tasks();
+        let previous = cache.entries.insert(
+            task.id,
+            CachedTask {
+                snapshot: snapshot.clone(),
+                last_sent: None,
+                pending: false,
+            },
+        );
+        if previous.is_some() {
+            cache.clear_idle(task.id);
+        }
+        drop(cache);
+        let _ = self.tx.send(EngineEvent::TaskAdded {
+            task_id: task.id,
+            namespace: task.namespace.clone(),
+            kind: task.kind,
+            total_bytes,
+            destination,
+        });
+        let _ = self.tx.send(EngineEvent::TaskStateChanged {
+            task_id: task.id,
+            from: Some(previous_state),
+            to: TransferState::Running,
+            reason: None,
+            at_ms: task.updated_at_ms,
+        });
+        // A fresh subscriber has only seen TaskAdded's zero counters. Publish
+        // verified bytes before opening the writer, even if the previous
+        // attempt had the same counts. A new attempt also clears stale rates.
+        if snapshot.bytes_done > 0 || previous.is_some() {
+            let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
+        }
+    }
+
+    pub(crate) fn warn(&self, message: String) {
+        self.emit(EngineEvent::LogNotice {
+            level: NoticeLevel::Warn,
+            task_id: None,
+            message,
+        });
+    }
+
+    /// Emits a non-progress event immediately (updating cached task state if applicable).
+    pub fn emit(&self, event: EngineEvent) {
+        let mut pending = None;
+        match &event {
+            EngineEvent::TaskAdded {
+                task_id,
+                namespace,
+                kind,
+                total_bytes,
+                ..
+            } => {
+                let mut cache = self.lock_tasks();
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    cache.entries.entry(*task_id)
+                {
+                    slot.insert(CachedTask {
+                        snapshot: TaskProgressSnapshot::queued(
+                            *task_id,
+                            namespace.clone(),
+                            *kind,
+                            *total_bytes,
+                            tdl_core::now_unix_ms(),
+                        ),
+                        last_sent: None,
+                        pending: false,
+                    });
+                }
+            }
+            EngineEvent::TaskStateChanged {
+                task_id, to, at_ms, ..
+            } => {
+                let mut cache = self.lock_tasks();
+                if let Some(cached) = cache.entries.get_mut(task_id) {
+                    let was_idle = is_idle_task_state(cached.snapshot.state);
+                    // Flush the latest coalesced progress before the state change so a
+                    // failure or pause never hides committed byte/chunk counts.
+                    if std::mem::take(&mut cached.pending) {
+                        pending = Some(cached.snapshot.clone());
+                    }
+                    cached.snapshot.state = *to;
+                    cached.snapshot.updated_at_ms = *at_ms;
+                    cached.snapshot.normalize_for_state();
+                    if is_finished_task_state(*to) {
+                        cached.last_sent = None;
+                    }
+                    if is_idle_task_state(*to) {
+                        cache.record_idle(*task_id);
+                    } else if was_idle {
+                        cache.clear_idle(*task_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(snapshot) = pending {
+            let _ = self.tx.send(EngineEvent::TransferProgress(snapshot));
+        }
+        let _ = self.tx.send(event);
+    }
+
+    /// Records a progress snapshot in the state cache and broadcasts it if the coalescing
+    /// interval has elapsed (or `force` is true, e.g., on completion).
+    pub(crate) fn emit_progress(&self, mut snapshot: TaskProgressSnapshot, force: bool) {
+        let task_id = snapshot.task_id;
+        let finished = is_finished_task_state(snapshot.state);
+        let idle = is_idle_task_state(snapshot.state);
+        let now = Instant::now();
+        let mut cache = self.lock_tasks();
+        let previous = cache.entries.get(&task_id);
+        let prev_sent = previous.and_then(|c| c.last_sent);
+        let previous_idle = previous
+            .map(|c| &c.snapshot)
+            .filter(|s| is_idle_task_state(s.state));
+        if let Some(prior) = previous_idle {
+            // The final sample may predate publication. Keep the commit time in that case.
+            if prior.state == snapshot.state {
+                snapshot.updated_at_ms = snapshot.updated_at_ms.max(prior.updated_at_ms);
+            } else if is_stale_transfer_update(
+                prior.updated_at_ms,
+                prior.state,
+                snapshot.updated_at_ms,
+                snapshot.state,
+                true,
+            ) {
+                return;
+            }
+        }
+        let should_send = finished
+            || force
+            || self.emit_interval.is_zero()
+            || prev_sent.is_none_or(|prev| now.duration_since(prev) >= self.emit_interval);
+        let last_sent = if finished {
+            None
+        } else if should_send {
+            Some(now)
+        } else {
+            prev_sent
+        };
+        let event = should_send.then(|| EngineEvent::TransferProgress(snapshot.clone()));
+        let was_idle = previous_idle.is_some();
+        snapshot.normalize_for_state();
+        cache.entries.insert(
+            task_id,
+            CachedTask {
+                snapshot,
+                last_sent,
+                pending: !should_send,
+            },
+        );
+        if idle {
+            cache.record_idle(task_id);
+        } else if was_idle {
+            cache.clear_idle(task_id);
+        }
+        drop(cache);
+
+        if let Some(event) = event {
+            let _ = self.tx.send(event);
+        }
+    }
+
+    /// Returns all currently tracked [`TaskProgressSnapshot`]s sorted by `(updated_at_ms, task_id)`.
+    pub(crate) fn task_snapshots(&self) -> Vec<TaskProgressSnapshot> {
+        let mut out: Vec<TaskProgressSnapshot> = self
+            .lock_tasks()
+            .entries
+            .values()
+            .map(|cached| cached.snapshot.clone())
+            .collect();
+        out.sort_by_key(|s| (s.updated_at_ms, s.task_id));
+        out
+    }
+
+    fn lock_tasks(&self) -> MutexGuard<'_, TaskSnapshotCache> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests;

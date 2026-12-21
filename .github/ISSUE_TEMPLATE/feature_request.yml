@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new command, flag, or improvement for tdl-next
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search [existing issues](https://github.com/beautifulrem/tdl-next/issues?q=is%3Aissue) first. Issues in English are preferred. 中文用户也可以用中文提交。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What workflow or environment requirement is difficult or unsupported today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: How should tdl-next (`tdln`) behave? Include example `tdln` CLI invocations or expected output if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and workarounds
+      description: Anything you tried or considered instead.

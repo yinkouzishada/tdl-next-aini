@@ -1,0 +1,460 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run label for the selected ref. Leave blank for its Cargo version, enter the matching version or choose nightly."
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+  workflow_run:
+    workflows:
+      - ci
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{
+    github.event_name == 'push' && 'tagged' ||
+    github.event_name == 'workflow_dispatch' && format('preview-{0}', github.run_id) ||
+    (github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.head_branch == 'main' &&
+    github.event.workflow_run.head_repository.full_name == github.repository &&
+    'nightly' || format('ignored-{0}', github.run_id)) }}
+  # Let a running publish finish replacing the rolling assets.
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset }})
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The asset/bin pairs below are the single source of truth for published release
+        # assets; unit tests in crates/tdl-engine/src/services/update/verify.rs and
+        # crates/tdl-testkit/src/mock_update.rs assert their asset lists equal this set.
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            zigbuild_target: ""
+            asset: tdln_MacOS_arm64.tar.gz
+            bin: tdln
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            zigbuild_target: ""
+            asset: tdln_MacOS_64bit.tar.gz
+            bin: tdln
+            archive: tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            zigbuild_target: x86_64-unknown-linux-gnu.2.28
+            asset: tdln_Linux_64bit.tar.gz
+            bin: tdln
+            archive: tar.gz
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            zigbuild_target: aarch64-unknown-linux-gnu.2.28
+            asset: tdln_Linux_arm64.tar.gz
+            bin: tdln
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            zigbuild_target: ""
+            asset: tdln_Windows_64bit.zip
+            bin: tdln.exe
+            archive: zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ matrix.target }}"
+
+      - name: Setup Zig for glibc 2.28 Linux builds
+        if: matrix.zigbuild_target != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_VERSION="0.13.0"
+          ARCHIVE="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          SHA256="d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea"
+          INSTALL_DIR="/usr/local/lib/zig-${ZIG_VERSION}"
+          if ! curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" "https://pkg.hexops.org/zig/${ARCHIVE}"; then
+            curl -fsSL --retry 3 -o "/tmp/${ARCHIVE}" "https://ziglang.org/download/${ZIG_VERSION}/${ARCHIVE}"
+          fi
+          echo "${SHA256}  /tmp/${ARCHIVE}" | sha256sum -c -
+          sudo rm -rf "${INSTALL_DIR}"
+          sudo mkdir -p "${INSTALL_DIR}"
+          sudo tar -xJf "/tmp/${ARCHIVE}" --strip-components=1 -C "${INSTALL_DIR}"
+          rm -f "/tmp/${ARCHIVE}"
+          echo "${INSTALL_DIR}" >> "$GITHUB_PATH"
+          "${INSTALL_DIR}/zig" version
+
+      - name: Install cargo-zigbuild
+        if: matrix.zigbuild_target != ''
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build release binary (Linux glibc 2.28)
+        if: matrix.zigbuild_target != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --locked --target "${{ matrix.zigbuild_target }}" --bin tdln
+          verinfo="$(readelf --version-info "target/${{ matrix.target }}/release/${{ matrix.bin }}")"
+          if grep -Eq 'GLIBC_2\.(29|[3-9][0-9]|[1-9][0-9]{2,})|GLIBC_[3-9]' <<<"$verinfo"; then
+            echo "::error::Binary requires glibc > 2.28"
+            printf '%s\n' "$verinfo"
+            exit 1
+          fi
+
+      - name: Build release binary (macOS / Windows)
+        if: matrix.zigbuild_target == ''
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin tdln
+
+      - name: Stage and package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist dist_stage
+          mkdir -p dist dist_stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist_stage/${{ matrix.bin }}"
+          chmod 0755 "dist_stage/${{ matrix.bin }}"
+          cp README.md README_zh.md LICENSE NOTICE dist_stage/
+          tar -czf "dist/${{ matrix.asset }}" -C dist_stage "${{ matrix.bin }}" README.md README_zh.md LICENSE NOTICE
+          tar -tzf "dist/${{ matrix.asset }}"
+
+      - name: Stage and package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force }
+          if (Test-Path dist_stage) { Remove-Item dist_stage -Recurse -Force }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          New-Item -ItemType Directory -Path dist_stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" -Destination "dist_stage\${{ matrix.bin }}"
+          Copy-Item README.md, README_zh.md, LICENSE, NOTICE -Destination dist_stage
+          Compress-Archive -Path dist_stage\* -DestinationPath "dist\${{ matrix.asset }}" -Force
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish-github-and-ghcr:
+    name: Checksums, Provenance, GitHub Release & GHCR
+    runs-on: ubuntu-24.04
+    needs: [build]
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      mode: ${{ steps.meta.outputs.mode }}
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO_NAME: ${{ github.repository }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          REPO_LC="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="ghcr.io/${REPO_LC}"
+          MAKE_LATEST=false
+
+          if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            python3 scripts/stage-npm.py --check-release-tag "$TAG"
+            TARGET_SHA="$EVENT_SHA"
+            if [[ "$TAG" == *-* ]]; then
+              MODE="prerelease-tag"
+              PRERELEASE="true"
+              GHCR_TAGS="${IMAGE_REPO}:${TAG}"
+            else
+              MODE="stable"
+              PRERELEASE="false"
+              GHCR_TAGS="${IMAGE_REPO}:${TAG}"
+              # A retry or a backfill must not move either latest pointer backwards.
+              PUBLISHED="$(gh api --paginate "repos/$REPO_NAME/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+              NEWEST="$(printf '%s\n' "$PUBLISHED" "$TAG" \
+                | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -n 1)"
+              if [[ "$TAG" == "$NEWEST" ]]; then
+                MAKE_LATEST=true
+                GHCR_TAGS="$(printf '%s\n%s:latest' "$GHCR_TAGS" "$IMAGE_REPO")"
+              else
+                echo "::notice::Publishing $TAG without replacing $NEWEST as latest"
+              fi
+            fi
+            SHOULD_PUBLISH="true"
+            OCI_VERSION="$TAG"
+          elif [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            TARGET_SHA="$WORKFLOW_RUN_SHA"
+            TAG="nightly"
+            PRERELEASE="true"
+            GHCR_TAGS="${IMAGE_REPO}:edge"
+            OCI_VERSION="nightly-${TARGET_SHA:0:7}"
+            # The release token cannot publish a different set of workflows.
+            # Check before moving the tag so it stays paired with its assets.
+            TESTED_WORKFLOWS="$(git rev-parse --verify "${TARGET_SHA}:.github/workflows")"
+            MAIN_WORKFLOWS="$(git rev-parse --verify refs/remotes/origin/main:.github/workflows)"
+            if [[ "$TESTED_WORKFLOWS" != "$MAIN_WORKFLOWS" ]]; then
+              echo "::notice::Skipping nightly publish: workflows on main have changed since ${TARGET_SHA}"
+              MODE="stale-nightly"
+              SHOULD_PUBLISH="false"
+            elif git rev-parse -q --verify refs/tags/nightly >/dev/null 2>&1 \
+              && git merge-base --is-ancestor "$TARGET_SHA" refs/tags/nightly \
+              && [[ "$(git rev-parse 'refs/tags/nightly^{commit}')" != "$TARGET_SHA" ]]; then
+              echo "::notice::Skipping nightly publish: ${TARGET_SHA} is older than existing nightly tag"
+              MODE="stale-nightly"
+              SHOULD_PUBLISH="false"
+            else
+              MODE="nightly"
+              SHOULD_PUBLISH="true"
+            fi
+          else
+            MODE="dry-run"
+            TAG="$(python3 scripts/stage-npm.py --preview-tag "$INPUT_TAG")"
+            TARGET_SHA="$EVENT_SHA"
+            if [[ "$TAG" == *-* || "$TAG" == "nightly" ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+            SHOULD_PUBLISH="false"
+            GHCR_TAGS="${IMAGE_REPO}:${TAG}"
+            OCI_VERSION="$TAG"
+          fi
+
+          SHORT_SHA="${TARGET_SHA:0:7}"
+          {
+            echo "mode=$MODE"
+            echo "version_tag=$TAG"
+            echo "is_prerelease=$PRERELEASE"
+            echo "make_latest=$MAKE_LATEST"
+            echo "should_publish=$SHOULD_PUBLISH"
+            echo "target_sha=$TARGET_SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "oci_version=$OCI_VERSION"
+            echo "image_repo=$IMAGE_REPO"
+            echo "ghcr_tags<<EOF"
+            printf '%s\n' "$GHCR_TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -la
+          sha256sum tdln_* > tdln_checksums.txt
+          cat tdln_checksums.txt
+          sha256sum -c tdln_checksums.txt
+
+      - name: Attest build provenance
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/tdln_*
+
+      - name: Update rolling nightly tag and build release notes
+        if: steps.meta.outputs.mode == 'nightly'
+        env:
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          CI_RUN_URL: ${{ github.event.workflow_run.html_url }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+        run: |
+          set -euo pipefail
+          git tag -f nightly "$TARGET_SHA"
+          git push -f origin refs/tags/nightly
+
+          LAST_STABLE="$(git tag -l 'v*' --sort=-v:refname | awk '!/[-]/{print; exit}')"
+          if [[ -n "$LAST_STABLE" ]]; then
+            COMMIT_LOG="$(git log --no-merges --format="- \`%h\` %s" "${LAST_STABLE}..${TARGET_SHA}" -n 25)"
+            LOG_HEADING="### Changes since \`${LAST_STABLE}\`"
+          else
+            COMMIT_LOG="$(git log --no-merges --format="- \`%h\` %s" "${TARGET_SHA}" -n 25)"
+            LOG_HEADING="### Recent commits"
+          fi
+          if [[ -z "$COMMIT_LOG" ]]; then
+            COMMIT_LOG="- No commits beyond \`${LAST_STABLE}\`."
+          fi
+
+          {
+            printf '%s\n' "Automated rolling pre-release built from \`main\` after CI passed."
+            printf '\n'
+            printf '%s\n' "- **Commit:** \`${TARGET_SHA}\` (\`${SHORT_SHA}\`)"
+            printf '%s\n' "- **Built at (UTC):** $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            printf '%s\n' "- **CI run:** ${CI_RUN_URL}"
+            printf '%s\n' "- **Docker:** \`${IMAGE_REPO}:edge\`"
+            printf '%s\n' "- **npm:** Not published (npm only publishes tagged stable \`vX.Y.Z\` releases)"
+            printf '\n'
+            printf '%s\n' "### Install this pre-release"
+            printf '\n'
+            printf '%s\n' '```sh'
+            printf '%s\n' 'curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh -s -- --version nightly'
+            printf '%s\n' '```'
+            printf '\n'
+            printf '%s\n' "$LOG_HEADING"
+            printf '\n'
+            printf '%s\n' "$COMMIT_LOG"
+          } > nightly-notes.md
+          cat nightly-notes.md
+
+      - name: Publish GitHub Release (tagged)
+        if: steps.meta.outputs.mode == 'stable' || steps.meta.outputs.mode == 'prerelease-tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.meta.outputs.make_latest }}
+          fail_on_unmatched_files: true
+          files: dist/tdln_*
+
+      - name: Publish GitHub Pre-release (rolling nightly)
+        if: steps.meta.outputs.mode == 'nightly'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          target_commitish: ${{ steps.meta.outputs.target_sha }}
+          name: "Nightly Pre-release (${{ steps.meta.outputs.short_sha }})"
+          body_path: nightly-notes.md
+          prerelease: true
+          make_latest: "false"
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: dist/tdln_*
+
+      - name: Extract Linux binaries for multi-arch GHCR container
+        run: |
+          set -euo pipefail
+          mkdir -p docker_bins/amd64 docker_bins/arm64
+          tar -xzf dist/tdln_Linux_64bit.tar.gz -C docker_bins/amd64 tdln
+          tar -xzf dist/tdln_Linux_arm64.tar.gz -C docker_bins/arm64 tdln
+          chmod 0755 docker_bins/amd64/tdln docker_bins/arm64/tdln
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build linux/amd64 image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: scripts/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.meta.outputs.image_repo }}:smoke
+
+      - name: Smoke-test GHCR container binary and glibc ABI
+        run: docker run --rm "${{ steps.meta.outputs.image_repo }}:smoke" version
+
+      - name: Check container storage with host-owned bind mounts
+        env:
+          IMAGE: ${{ steps.meta.outputs.image_repo }}:smoke
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/tdln-mount.XXXXXXXX")"
+          mkdir -p "$root/data" "$root/downloads"
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e HOME=/data -e TDLN_NO_UPDATE_CHECK=1 \
+            -v "$root/data:/data" -v "$root/downloads:/downloads" \
+            "$IMAGE" account ls --json
+          test -f "$root/data/tdln.sqlite"
+          test "$(stat -c %u "$root/data/tdln.sqlite")" = "$(id -u)"
+
+      - name: Log in to GitHub Container Registry
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch GHCR image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: scripts/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.meta.outputs.should_publish == 'true' }}
+          tags: ${{ steps.meta.outputs.ghcr_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.oci_version }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.target_sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+
+  publish-npm:
+    name: Dispatch npm Publish
+    needs: [publish-github-and-ghcr]
+    # Only tagged stable `vX.Y.Z` releases publish to npm; nightly and pre-release tags never do.
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.publish-github-and-ghcr.outputs.mode == 'stable' &&
+      needs.publish-github-and-ghcr.outputs.is_prerelease == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      # Dispatched (not called via workflow_call) so npm-publish.yml is the top-level
+      # workflow that npm trusted publishing validates. workflow_dispatch is one of the
+      # events GITHUB_TOKEN is allowed to trigger.
+      - name: Dispatch npm-publish.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish-github-and-ghcr.outputs.version_tag }}
+        run: gh workflow run npm-publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
