@@ -22,7 +22,7 @@
 
 - **页面**：账号（扫码 / 验证码 / Telegram Desktop `tdata` 登录、多账号命名空间）· 会话与媒体浏览 · 新建下载（过滤、预览、实时进度）· 传输（队列、暂停/恢复/取消、吞吐曲线、历史）· 发送（上传、转发/克隆）· 设置（网络代理、运行信息、重看新手引导）
 - **首次启动**：三步引导介绍功能、登录方式与代理设置。
-- **打包**：`cd apps/desktop && npm install && npm run tauri build` 生成 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.0_x64-setup.exe`（当前用户 NSIS 安装包，无需管理员权限）。
+- **打包**：`cd apps/desktop && npm install && npm run tauri build` 生成 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.1_x64-setup.exe`（当前用户 NSIS 安装包，无需管理员权限）。
 - **文档**：[docs/gui/README.md](docs/gui/README.md)。下方 CLI 与 TUI 用法保持不变。
 
 ## 为什么是 tdl-next

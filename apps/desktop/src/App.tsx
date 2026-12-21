@@ -168,7 +168,7 @@ export default function App() {
               title={boot?.signed_in ? "已登录" : "未登录"}
             />
           </div>
-          <span className="version">v{boot?.version ?? "1.0.0"} · 桌面端</span>
+          <span className="version">v{boot?.version ?? "1.0.1"} · 桌面端</span>
         </div>
       </aside>
 

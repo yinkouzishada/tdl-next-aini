@@ -49,10 +49,14 @@ export interface TdataInspectDto {
   accounts: { index: number; user_id: number; main_dc: number }[];
 }
 
+/**
+ * Telegram 的 peer ID 与 access_hash 是 64 位整数，可能超过 JS Number 的安全范围（2^53）。
+ * 后端把它们序列化成十进制字符串跨 IPC 传输；前端只原样透传，不要 Number() 转换。
+ */
 export interface PeerRef {
-  id: number;
+  id: string;
   kind: "User" | "Chat" | "Channel";
-  access_hash: number | null;
+  access_hash: string | null;
 }
 
 export interface DialogDto {

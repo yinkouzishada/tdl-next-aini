@@ -22,7 +22,7 @@ This fork ships a Tauri 2 desktop app (`apps/desktop/`) that embeds the same hea
 
 - **Pages**: Accounts (QR / phone-code / Telegram Desktop `tdata` login, multi-account namespaces) · Chats & media browser · New download (filters, preview, live progress) · Transfers (queue, pause/resume/cancel, throughput chart, history) · Send (upload, forward/clone) · Settings (network proxy, runtime info, replay onboarding)
 - **First launch**: a three-step onboarding tour introduces the features, login methods and proxy setup.
-- **Build**: `cd apps/desktop && npm install && npm run tauri build` produces `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.0_x64-setup.exe` (per-user NSIS installer, no admin required).
+- **Build**: `cd apps/desktop && npm install && npm run tauri build` produces `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.1_x64-setup.exe` (per-user NSIS installer, no admin required).
 - **Docs**: [docs/gui/README.md](docs/gui/README.md) (Chinese). The CLI and TUI below are unchanged.
 
 ## Why tdl-next
