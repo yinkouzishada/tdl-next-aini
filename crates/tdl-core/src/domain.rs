@@ -337,6 +337,7 @@ mod tests {
                 },
                 video_meta: None,
                 audio_meta: None,
+                thumbnail: None,
             }),
             views: None,
             forwards: None,

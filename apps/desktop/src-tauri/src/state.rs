@@ -17,7 +17,7 @@ use tdl_engine::{
     AccountSummary, CancelToken, ChatDialogRecord, DownloadOptions, EngineConfig, EngineError,
     EngineHandle, ForwardMode, ForwardOptions, KernelDownloadRequest, LoginStepOutcome,
     OpenNamespaceOptions, QrStepOutcome, TdataImportOptions, TdataInspection, TwoFactorChallenge,
-    UploadOptions, fallback_media_name, inspect_tdata,
+    UploadOptions, fallback_media_name, fetch_thumbnail_bytes, inspect_tdata,
 };
 use tdl_protocol::{
     CodeToken, DialogSummary, GrammersBackend, HistoryQuery, MessageSummary, PeerIdKind,
@@ -318,6 +318,21 @@ pub struct NetworkSettingsDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TransferSettingsDto {
+    pub threads: usize,
+    pub limit: usize,
+    pub pool_size: usize,
+    pub adaptive: bool,
+    pub default_threads: usize,
+    pub default_limit: usize,
+    pub default_pool_size: usize,
+    pub chunk_size: i32,
+    pub namespace: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TransferNotice {
     pub task_id: String,
     pub message: String,
@@ -459,6 +474,7 @@ pub struct MediaItemDto {
     pub mime_type: Option<String>,
     pub size: Option<u64>,
     pub caption: String,
+    pub has_thumbnail: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -644,10 +660,56 @@ struct ServeRuntime {
     info: ServeInfoDto,
 }
 
+/// Resolved transfer tuning values applied to the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TuningValues {
+    threads: usize,
+    limit: usize,
+    pool_size: usize,
+    adaptive: bool,
+}
+
+/// Persisted transfer tuning choices (`<data_dir>/desktop.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GuiTuning {
+    #[serde(default)]
+    threads: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    pool_size: Option<usize>,
+    #[serde(default)]
+    adaptive: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct GuiSettings {
     #[serde(default)]
     proxy: Option<String>,
+    #[serde(default)]
+    tuning: Option<GuiTuning>,
+}
+
+fn tuning_from_config(cfg: &EngineConfig) -> TuningValues {
+    TuningValues {
+        threads: cfg.app.threads,
+        limit: cfg.app.limit,
+        pool_size: cfg.app.pool_size,
+        adaptive: cfg.adaptive.enabled,
+    }
+}
+
+fn tuning_in_range(values: TuningValues) -> Result<(), String> {
+    for (label, value) in [
+        ("每任务分块并发（threads）", values.threads),
+        ("同时传输任务（limit）", values.limit),
+        ("每数据中心连接池（pool）", values.pool_size),
+    ] {
+        if !(1..=64).contains(&value) {
+            return Err(format!("{label} 必须在 1–64 之间"));
+        }
+    }
+    Ok(())
 }
 
 fn load_gui_settings(path: &std::path::Path) -> GuiSettings {
@@ -748,6 +810,7 @@ pub struct DesktopState {
     settings_path: PathBuf,
     saved_proxy: StdMutex<Option<String>>,
     media_cache: Arc<StdMutex<HashMap<String, MessageSummary>>>,
+    thumbnail_cache: Arc<StdMutex<HashMap<String, Option<String>>>>,
     upload_jobs: Arc<StdMutex<HashMap<String, UploadFinishedPayload>>>,
     forward_jobs: Arc<StdMutex<HashMap<String, ForwardFinishedPayload>>>,
     serve: StdMutex<Option<ServeRuntime>>,
@@ -776,6 +839,7 @@ impl DesktopState {
                 settings_path: PathBuf::new(),
                 saved_proxy: StdMutex::new(None),
                 media_cache: Arc::new(StdMutex::new(HashMap::new())),
+                thumbnail_cache: Arc::new(StdMutex::new(HashMap::new())),
                 upload_jobs: Arc::new(StdMutex::new(HashMap::new())),
                 forward_jobs: Arc::new(StdMutex::new(HashMap::new())),
                 serve: StdMutex::new(None),
@@ -810,10 +874,27 @@ impl DesktopState {
                 Err(err) => eprintln!("ignoring invalid saved proxy setting: {err}"),
             }
         }
+        let mut adaptive_enabled = true;
+        if let Some(tuning) = loaded_settings.tuning.as_ref() {
+            if let Some(v) = tuning.threads.filter(|v| (1..=64).contains(v)) {
+                app.threads = v;
+            }
+            if let Some(v) = tuning.limit.filter(|v| (1..=64).contains(v)) {
+                app.limit = v;
+            }
+            if let Some(v) = tuning.pool_size.filter(|v| (1..=64).contains(v)) {
+                app.pool_size = v;
+            }
+            if let Some(v) = tuning.adaptive {
+                adaptive_enabled = v;
+            }
+        }
         let base_profile = app.app_profile.clone();
         let ntp = app.ntp_server.clone();
-        let cfg = EngineConfig::from_app_config(app)
+        let mut cfg = EngineConfig::from_app_config(app)
             .map_err(|e| map_err("引擎配置无效", e))?;
+        cfg.adaptive.enabled = adaptive_enabled;
+        cfg.adaptive.max_workers = cfg.app.threads;
         let namespace = cfg.app.namespace.clone();
 
         let storage = StorageHandle::open_with_lock_cancellation(
@@ -866,6 +947,7 @@ impl DesktopState {
             settings_path,
             saved_proxy: StdMutex::new(saved_proxy),
             media_cache: Arc::new(StdMutex::new(HashMap::new())),
+            thumbnail_cache: Arc::new(StdMutex::new(HashMap::new())),
             upload_jobs: Arc::new(StdMutex::new(HashMap::new())),
             forward_jobs: Arc::new(StdMutex::new(HashMap::new())),
             serve: StdMutex::new(None),
@@ -970,12 +1052,24 @@ impl DesktopState {
         let old_backend = std::mem::replace(&mut inner.backend, backend);
         inner.namespace = target.clone();
         inner.pending = PendingAuth::default();
+        self.clear_media_caches();
         self.restart_bridge(&inner.engine);
         old_backend.shutdown().await;
         if let Ok(handle) = Arc::try_unwrap(old_engine) {
             let _ = handle.shutdown().await;
         }
         Ok(())
+    }
+
+    fn clear_media_caches(&self) {
+        self.media_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.thumbnail_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     pub async fn logout_current(&self) -> Result<BootstrapInfo, String> {
@@ -1217,6 +1311,7 @@ impl DesktopState {
     /// Resolves sources into the planned download list without touching files or tasks.
     pub async fn preview_download(&self, req: DownloadRequest) -> Result<DownloadPreviewDto, String> {
         self.ensure_ready()?;
+        reject_bare_channel_links(&req.sources)?;
         let guard = self.inner.lock().await;
         let inner = guard.as_ref().ok_or("引擎未初始化")?;
         let opts = build_download_options(&inner.namespace, req)?;
@@ -1252,6 +1347,7 @@ impl DesktopState {
     /// Progress arrives through `engine://event`; completion through `download://finished`.
     pub async fn start_download(&self, req: DownloadRequest) -> Result<StartDownloadDto, String> {
         self.ensure_ready()?;
+        reject_bare_channel_links(&req.sources)?;
         let (engine, opts) = {
             let guard = self.inner.lock().await;
             let inner = guard.as_ref().ok_or("引擎未初始化")?;
@@ -1564,42 +1660,137 @@ impl DesktopState {
         };
         let mut guard = self.inner.lock().await;
         let inner = guard.as_mut().ok_or("引擎未初始化")?;
-        let previous_saved = self
-            .saved_proxy
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let previous_file = load_gui_settings(&self.settings_path);
         let previous_proxy = inner.engine.config().app.proxy.clone();
 
-        save_gui_settings(
-            &self.settings_path,
-            &GuiSettings {
-                proxy: new_saved.clone(),
-            },
-        )?;
-        if let Err(err) = self.rebuild_engine_with_proxy(inner, target_proxy).await {
-            // Roll back both the persisted choice and the running connections.
-            let _ = save_gui_settings(
-                &self.settings_path,
-                &GuiSettings {
-                    proxy: previous_saved.clone(),
-                },
-            );
-            let _ = self.rebuild_engine_with_proxy(inner, previous_proxy).await;
+        let mut next_file = previous_file.clone();
+        next_file.proxy = new_saved.clone();
+        save_gui_settings(&self.settings_path, &next_file)?;
+        if let Err(err) = self
+            .rebuild_engine(
+                inner,
+                target_proxy,
+                None,
+                "应用代理并重建引擎连接失败",
+            )
+            .await
+        {
+            let _ = save_gui_settings(&self.settings_path, &previous_file);
+            let _ = self
+                .rebuild_engine(
+                    inner,
+                    previous_proxy,
+                    None,
+                    "回滚代理并重建引擎连接失败",
+                )
+                .await;
             return Err(err);
         }
-        *self.saved_proxy.lock().unwrap_or_else(|p| p.into_inner()) = new_saved;
+        *self
+            .saved_proxy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = new_saved;
         Ok(self.network_settings_dto(inner))
     }
 
-    async fn rebuild_engine_with_proxy(
+    pub async fn get_transfer_settings(&self) -> Result<TransferSettingsDto, String> {
+        self.ensure_ready()?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        Ok(self.transfer_settings_dto(inner))
+    }
+
+    fn transfer_settings_dto(&self, inner: &Inner) -> TransferSettingsDto {
+        let cfg = inner.engine.config();
+        let defaults = AppConfig::default();
+        TransferSettingsDto {
+            threads: cfg.app.threads,
+            limit: cfg.app.limit,
+            pool_size: cfg.app.pool_size,
+            adaptive: cfg.adaptive.enabled,
+            default_threads: defaults.threads,
+            default_limit: defaults.limit,
+            default_pool_size: defaults.pool_size,
+            chunk_size: cfg.app.part_size,
+            namespace: inner.namespace.to_string(),
+            version: self.version.clone(),
+        }
+    }
+
+    /// Saves transfer tuning (threads/limit/pool + AIMD switch) and rebuilds the engine.
+    ///
+    /// Values apply to newly started/resumed transfers; the engine is replaced so active
+    /// transfers may pause and can be resumed from the Transfers page.
+    pub async fn set_transfer_settings(
+        &self,
+        threads: usize,
+        limit: usize,
+        pool_size: usize,
+        adaptive: bool,
+    ) -> Result<TransferSettingsDto, String> {
+        self.ensure_ready()?;
+        let next = TuningValues {
+            threads,
+            limit,
+            pool_size,
+            adaptive,
+        };
+        tuning_in_range(next)?;
+        self.stop_serve_internal().await;
+        let mut guard = self.inner.lock().await;
+        let inner = guard.as_mut().ok_or("引擎未初始化")?;
+        let previous_file = load_gui_settings(&self.settings_path);
+        let previous_tuning = tuning_from_config(inner.engine.config());
+        let previous_proxy = inner.engine.config().app.proxy.clone();
+
+        let mut next_file = previous_file.clone();
+        next_file.tuning = Some(GuiTuning {
+            threads: Some(next.threads),
+            limit: Some(next.limit),
+            pool_size: Some(next.pool_size),
+            adaptive: Some(next.adaptive),
+        });
+        save_gui_settings(&self.settings_path, &next_file)?;
+        if let Err(err) = self
+            .rebuild_engine(
+                inner,
+                previous_proxy.clone(),
+                Some(next),
+                "应用传输调优并重建引擎失败",
+            )
+            .await
+        {
+            let _ = save_gui_settings(&self.settings_path, &previous_file);
+            let _ = self
+                .rebuild_engine(
+                    inner,
+                    previous_proxy,
+                    Some(previous_tuning),
+                    "回滚传输调优并重建引擎失败",
+                )
+                .await;
+            return Err(err);
+        }
+        Ok(self.transfer_settings_dto(inner))
+    }
+
+    async fn rebuild_engine(
         &self,
         inner: &mut Inner,
         proxy: ProxyConfig,
+        tuning: Option<TuningValues>,
+        context: &str,
     ) -> Result<(), String> {
         let ns = inner.namespace.clone();
         let mut cfg = inner.engine.config().clone();
         cfg.app.proxy = proxy;
+        if let Some(t) = tuning {
+            cfg.app.threads = t.threads;
+            cfg.app.limit = t.limit;
+            cfg.app.pool_size = t.pool_size;
+            cfg.adaptive.max_workers = t.threads;
+            cfg.adaptive.enabled = t.adaptive;
+        }
         cfg.app.namespace = ns.clone();
         let secrets = inner
             .engine
@@ -1620,10 +1811,12 @@ impl DesktopState {
             &cancel,
         )
         .await
-        .map_err(|e| map_err("应用代理并重建引擎连接失败", e))?;
+        .map_err(|e| map_err(context, e))?;
         let old_engine = std::mem::replace(&mut inner.engine, Arc::new(engine));
         let old_backend = std::mem::replace(&mut inner.backend, backend);
         inner.pending = PendingAuth::default();
+        // Namespace is unchanged: keep the media/thumbnail cache so open chats and
+        // pending downloads keep working across the reconnect.
         self.restart_bridge(&inner.engine);
         old_backend.shutdown().await;
         if let Ok(handle) = Arc::try_unwrap(old_engine) {
@@ -1771,6 +1964,70 @@ impl DesktopState {
     }
 
     // ---------- M3: upload & forward ----------
+
+    /// Returns a small thumbnail for the cached media message as a data URL.
+    ///
+    /// `Ok(None)` means the message has no thumbnail or the fetch failed; the UI then
+    /// falls back to its kind icon. Successful and failed results are cached in memory.
+    pub async fn get_media_thumbnail(
+        &self,
+        peer: PeerRefDto,
+        message_id: i32,
+    ) -> Result<Option<String>, String> {
+        self.ensure_ready()?;
+        let peer: PeerRefData = peer.into();
+        let key = media_cache_key(&peer, message_id);
+        if let Some(cached) = self
+            .thumbnail_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let (engine, location) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            let msg = {
+                let cache = self.media_cache.lock().unwrap_or_else(|p| p.into_inner());
+                cache
+                    .get(&key)
+                    .cloned()
+                    .ok_or("媒体信息已过期或尚未加载，请重新打开该会话")?
+            };
+            let location = msg.media.as_ref().and_then(|m| m.thumbnail.clone());
+            (Arc::clone(&inner.engine), location)
+        };
+        let Some(location) = location else {
+            self.cache_thumbnail(&key, None);
+            return Ok(None);
+        };
+        let cancel = engine.cancel_token();
+        let encoded = match fetch_thumbnail_bytes(&engine, &location, &cancel).await {
+            Ok(bytes) if bytes.len() <= 2 * 1024 * 1024 => thumbnail_mime(&bytes).map(|mime| {
+                use base64::Engine as _;
+                format!(
+                    "data:{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                )
+            }),
+            _ => None,
+        };
+        self.cache_thumbnail(&key, encoded.clone());
+        Ok(encoded)
+    }
+
+    fn cache_thumbnail(&self, key: &str, value: Option<String>) {
+        let mut cache = self
+            .thumbnail_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cache.len() > 2000 {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), value);
+    }
 
     pub async fn start_upload(&self, req: UploadRequest) -> Result<ActionStartedDto, String> {
         self.ensure_ready()?;
@@ -2056,6 +2313,77 @@ fn nonempty(value: Option<String>) -> Option<String> {
     }
 }
 
+fn thumbnail_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Detects bare channel/group profile links (`https://t.me/<name>` without a message ID),
+/// which cannot be downloaded directly. Returns a localized hint for the user.
+fn bare_channel_link_hint(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let host_end = no_scheme.find(['/', '?', '#']).unwrap_or(no_scheme.len());
+    let host = no_scheme[..host_end].to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "t.me" | "www.t.me" | "telegram.me" | "www.telegram.me" | "telegram.dog"
+    ) {
+        return None;
+    }
+    let after_host = &no_scheme[host_end..];
+    let path = after_host.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
+    match segs.as_slice() {
+        [] => Some(format!(
+            "「{trimmed}」没有指定会话。请使用具体消息链接 https://t.me/<用户名>/<消息ID>，或到「会话」页浏览并下载。"
+        )),
+        [first] if first.starts_with('+') || *first == "joinchat" => Some(format!(
+            "「{trimmed}」是群组/频道邀请链接，不能直接下载。请先在 Telegram 中加入该会话，再到「会话」页浏览并下载媒体。"
+        )),
+        [first] if *first == "c" || *first == "s" => Some(format!(
+            "「{trimmed}」缺少消息 ID。请改用 https://t.me/{first}/<会话ID>/<消息ID>，或到「会话」页浏览下载。"
+        )),
+        [first] => {
+            let user = first.trim_start_matches('@');
+            Some(format!(
+                "「{trimmed}」是频道/群组主页链接，还缺少消息 ID。请改用 https://t.me/{user}/<消息ID>，或到「会话」页搜索 @{user} 选中该会话后直接下载媒体。"
+            ))
+        }
+        [first, second] if *first == "c" || *first == "joinchat" => Some(format!(
+            "「{trimmed}」缺少消息 ID。请补全为 https://t.me/{first}/{second}/<消息ID>，或到「会话」页浏览下载。"
+        )),
+        [first, second] if *first == "s" => {
+            let user = second.trim_start_matches('@');
+            Some(format!(
+                "「{trimmed}」是频道预览链接，还缺少消息 ID。请改用 https://t.me/{user}/<消息ID>，或到「会话」页搜索 @{user} 选中该会话后直接下载媒体。"
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn reject_bare_channel_links(sources: &[String]) -> Result<(), String> {
+    for source in sources {
+        if let Some(hint) = bare_channel_link_hint(source) {
+            return Err(hint);
+        }
+    }
+    Ok(())
+}
+
 fn media_cache_key(peer: &PeerRefData, message_id: i32) -> String {
     format!("{:?}:{}:{}", peer.kind, peer.id, message_id)
 }
@@ -2098,6 +2426,7 @@ fn media_item_dto(msg: &MessageSummary, media: &tdl_protocol::MediaSummary) -> M
         mime_type: media.mime_type.clone(),
         size: media.size,
         caption,
+        has_thumbnail: media.thumbnail.is_some(),
     }
 }
 

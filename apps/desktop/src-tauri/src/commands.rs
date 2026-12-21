@@ -7,7 +7,7 @@ use crate::state::{
     DownloadDefaultsDto, DownloadFinishedPayload, DownloadPreviewDto, DownloadRequest,
     ForwardFinishedPayload, ForwardRequest, MediaPageDto, MediaStartedDto, NetworkSettingsDto,
     PeerRefDto, PreparedDto, ResumeTransferDto, ServeInfoDto, ServeRequest, StartDownloadDto,
-    TdataInspectDto, TransfersPayload, UploadFinishedPayload, UploadRequest,
+    TdataInspectDto, TransferSettingsDto, TransfersPayload, UploadFinishedPayload, UploadRequest,
 };
 
 fn emit_session_changed(app: &AppHandle) {
@@ -205,6 +205,35 @@ pub async fn set_network_proxy(
 }
 
 #[tauri::command]
+pub async fn get_transfer_settings(
+    state: State<'_, DesktopState>,
+) -> Result<TransferSettingsDto, String> {
+    state.get_transfer_settings().await
+}
+
+#[tauri::command]
+pub async fn set_transfer_settings(
+    state: State<'_, DesktopState>,
+    threads: usize,
+    limit: usize,
+    pool_size: usize,
+    adaptive: bool,
+) -> Result<TransferSettingsDto, String> {
+    state
+        .set_transfer_settings(threads, limit, pool_size, adaptive)
+        .await
+}
+
+#[tauri::command]
+pub async fn get_media_thumbnail(
+    state: State<'_, DesktopState>,
+    peer: PeerRefDto,
+    message_id: i32,
+) -> Result<Option<String>, String> {
+    state.get_media_thumbnail(peer, message_id).await
+}
+
+#[tauri::command]
 pub async fn list_dialogs(state: State<'_, DesktopState>) -> Result<Vec<DialogDto>, String> {
     state.list_dialogs().await
 }
@@ -303,6 +332,9 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         resume_transfer,
         get_network_settings,
         set_network_proxy,
+        get_transfer_settings,
+        set_transfer_settings,
+        get_media_thumbnail,
         list_dialogs,
         list_media,
         download_chat_media,

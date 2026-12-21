@@ -4519,8 +4519,9 @@ dependencies = [
 
 [[package]]
 name = "tdl-desktop"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
+ "base64 0.21.7",
  "serde",
  "serde_json",
  "tauri",

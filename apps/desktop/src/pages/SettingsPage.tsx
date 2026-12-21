@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { IconRefresh } from "../components/Icons";
-import { api, errorText, type BootstrapInfo, type NetworkSettings } from "../lib/api";
+import {
+  api,
+  errorText,
+  type BootstrapInfo,
+  type NetworkSettings,
+  type TransferSettings,
+} from "../lib/api";
 
 interface SettingsPageProps {
   boot: BootstrapInfo | null;
@@ -16,6 +22,14 @@ const MODES: { id: ProxyMode; label: string; desc: string }[] = [
   { id: "manual", label: "手动代理", desc: "填写 socks5:// 或 http:// 地址" },
 ];
 
+function parseTuningNumber(raw: string, label: string): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 64) {
+    throw new Error(`${label} 必须是 1–64 的整数`);
+  }
+  return value;
+}
+
 export default function SettingsPage({ boot, onToast, onShowOnboarding }: SettingsPageProps) {
   const [settings, setSettings] = useState<NetworkSettings | null>(null);
   const [mode, setMode] = useState<ProxyMode>("auto");
@@ -24,14 +38,31 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [tuning, setTuning] = useState<TransferSettings | null>(null);
+  const [threads, setThreads] = useState("4");
+  const [limit, setLimit] = useState("2");
+  const [poolSize, setPoolSize] = useState("8");
+  const [adaptive, setAdaptive] = useState(true);
+  const [tuningSaving, setTuningSaving] = useState(false);
+  const [tuningError, setTuningError] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setTuningError(null);
     try {
-      const info = await api.getNetworkSettings();
+      const [info, transfer] = await Promise.all([
+        api.getNetworkSettings(),
+        api.getTransferSettings(),
+      ]);
       setSettings(info);
       setMode(info.mode);
       setUrl(info.url);
+      setTuning(transfer);
+      setThreads(String(transfer.threads));
+      setLimit(String(transfer.limit));
+      setPoolSize(String(transfer.poolSize));
+      setAdaptive(transfer.adaptive);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -66,6 +97,49 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
     }
   };
 
+  const tuningDirty =
+    tuning !== null &&
+    (Number(threads) !== tuning.threads ||
+      Number(limit) !== tuning.limit ||
+      Number(poolSize) !== tuning.poolSize ||
+      adaptive !== tuning.adaptive);
+
+  const applyTuning = async () => {
+    setTuningError(null);
+    let nextThreads: number;
+    let nextLimit: number;
+    let nextPool: number;
+    try {
+      nextThreads = parseTuningNumber(threads, "每任务分块并发（threads）");
+      nextLimit = parseTuningNumber(limit, "同时传输任务（limit）");
+      nextPool = parseTuningNumber(poolSize, "每数据中心连接池（pool）");
+    } catch (err) {
+      setTuningError(errorText(err));
+      return;
+    }
+    setTuningSaving(true);
+    try {
+      const info = await api.setTransferSettings({
+        threads: nextThreads,
+        limit: nextLimit,
+        poolSize: nextPool,
+        adaptive,
+      });
+      setTuning(info);
+      setThreads(String(info.threads));
+      setLimit(String(info.limit));
+      setPoolSize(String(info.poolSize));
+      setAdaptive(info.adaptive);
+      const net = await api.getNetworkSettings();
+      setSettings(net);
+      onToast("传输调优已保存，引擎已按新并发配置重建连接");
+    } catch (err) {
+      setTuningError(errorText(err));
+    } finally {
+      setTuningSaving(false);
+    }
+  };
+
   const partSizeMb = settings ? (settings.partSize / 1024 / 1024).toFixed(2).replace(/0+$/, "").replace(/\.$/, "") : "—";
 
   return (
@@ -73,10 +147,10 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
       <div className="page-head">
         <div>
           <h1>设置</h1>
-          <p>网络代理与运行信息。代理修改保存后立即生效：引擎会用新配置重建连接，当前账号、队列与历史不受影响。</p>
+          <p>网络代理、传输调优与运行信息。代理或并发修改保存后立即生效：引擎会用新配置重建连接，当前账号、队列与历史不受影响。</p>
         </div>
         <div className="page-actions">
-          <button type="button" className="btn ghost" onClick={() => void load()} disabled={loading || saving}>
+          <button type="button" className="btn ghost" onClick={() => void load()} disabled={loading || saving || tuningSaving}>
             <IconRefresh size={16} />
             {loading ? "读取中…" : "刷新"}
           </button>
@@ -167,8 +241,127 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
       <section className="card panel">
         <header className="panel-head">
           <div>
+            <h3>传输调优</h3>
+            <p className="field-help">
+              分块并发下载、连接池与自适应限速。保存后引擎会重建连接，正在运行的任务可能暂停，可在「传输」页恢复续传。
+            </p>
+          </div>
+          {tuning ? (
+            <div className="proxy-current">
+              <span className="proxy-label">分块大小</span>
+              <strong>
+                {(tuning.chunkSize / 1024 / 1024).toFixed(2).replace(/0+$/, "").replace(/\.$/, "")} MiB
+              </strong>
+            </div>
+          ) : null}
+        </header>
+
+        {tuningError ? (
+          <div className="alert error" role="alert">
+            {tuningError}
+          </div>
+        ) : null}
+
+        <div className="form-grid tuning-grid">
+          <label className="field">
+            <span className="field-label">每任务分块并发（threads）</span>
+            <input
+              className="input mono"
+              type="number"
+              min={1}
+              max={64}
+              step={1}
+              value={threads}
+              onChange={(e) => {
+                setThreads(e.target.value);
+                if (tuningError) setTuningError(null);
+              }}
+              disabled={tuningSaving || !tuning}
+            />
+            <span className="field-help">
+              单个文件同时拉取的分块数，默认 {tuning?.defaultThreads ?? 4}，范围 1–64；慢慢加到 8–16 观察效果。
+            </span>
+          </label>
+          <label className="field">
+            <span className="field-label">同时传输任务（limit）</span>
+            <input
+              className="input mono"
+              type="number"
+              min={1}
+              max={64}
+              step={1}
+              value={limit}
+              onChange={(e) => {
+                setLimit(e.target.value);
+                if (tuningError) setTuningError(null);
+              }}
+              disabled={tuningSaving || !tuning}
+            />
+            <span className="field-help">
+              同时运行的下载任务数，默认 {tuning?.defaultLimit ?? 2}，范围 1–64。
+            </span>
+          </label>
+          <label className="field">
+            <span className="field-label">每数据中心连接池（pool）</span>
+            <input
+              className="input mono"
+              type="number"
+              min={1}
+              max={64}
+              step={1}
+              value={poolSize}
+              onChange={(e) => {
+                setPoolSize(e.target.value);
+                if (tuningError) setTuningError(null);
+              }}
+              disabled={tuningSaving || !tuning}
+            />
+            <span className="field-help">
+              每个数据中心的独立媒体连接数，默认 {tuning?.defaultPoolSize ?? 8}，范围 1–64。
+            </span>
+          </label>
+        </div>
+
+        <label className="check-line">
+          <input
+            type="checkbox"
+            checked={adaptive}
+            onChange={(e) => {
+              setAdaptive(e.target.checked);
+              if (tuningError) setTuningError(null);
+            }}
+            disabled={tuningSaving || !tuning}
+          />
+          <span>
+            <strong>自适应限速（AIMD）</strong>
+            ：遇到限流（FloodWait）、瞬断错误或延迟尖峰时自动减半并发，连续成功后逐步加回。
+            当前网络抖动大或代理较慢时它可能把并发压到 1；关闭后固定按上面的 threads 并发，不再自动降速（仍会遵守 Telegram 的限流等待）。
+          </span>
+        </label>
+
+        <div className="row between">
+          <span className="field-help">
+            保存位置：数据目录下的 <code>desktop.json</code>；当前生效值见下方运行信息。
+          </span>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => void applyTuning()}
+            disabled={tuningSaving || loading || !tuning || !tuningDirty}
+          >
+            {tuningSaving ? "正在重建引擎…" : "保存调优并重连"}
+          </button>
+        </div>
+      </section>
+
+      <section className="card panel">
+        <header className="panel-head">
+          <div>
             <h3>运行信息</h3>
-            <p className="field-help">来自引擎配置的只读信息；并发参数当前由默认值或 TDLN_* 环境变量决定。</p>
+            <p className="field-help">
+              来自引擎配置的只读信息；并发参数显示当前生效值，可在上方「传输调优」修改（启动时环境变量
+              TDLN_* 作为初始值）。
+            </p>
           </div>
         </header>
         {settings ? (

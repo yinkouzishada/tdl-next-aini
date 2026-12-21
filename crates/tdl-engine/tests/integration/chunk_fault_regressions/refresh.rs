@@ -52,6 +52,7 @@ impl InMemHooks for RefreshFloodHook {
             origin: origin.clone(),
             video_meta: None,
             audio_meta: None,
+            thumbnail: None,
         }]))
     }
 }

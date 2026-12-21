@@ -78,6 +78,7 @@ export interface MediaItem {
   mimeType: string | null;
   size: number | null;
   caption: string;
+  hasThumbnail: boolean;
 }
 
 export interface MediaPage {
@@ -293,6 +294,19 @@ export interface TransferNotice {
   message: string;
 }
 
+export interface TransferSettings {
+  threads: number;
+  limit: number;
+  poolSize: number;
+  adaptive: boolean;
+  defaultThreads: number;
+  defaultLimit: number;
+  defaultPoolSize: number;
+  chunkSize: number;
+  namespace: string;
+  version: string;
+}
+
 export interface NetworkSettings {
   mode: "auto" | "direct" | "manual";
   url: string;
@@ -348,6 +362,11 @@ export const api = {
   resumeTransfer: (taskId: string) => invoke<ResumeTransfer>("resume_transfer", { taskId }),
   getNetworkSettings: () => invoke<NetworkSettings>("get_network_settings"),
   setNetworkProxy: (input: string) => invoke<NetworkSettings>("set_network_proxy", { input }),
+  getTransferSettings: () => invoke<TransferSettings>("get_transfer_settings"),
+  setTransferSettings: (req: { threads: number; limit: number; poolSize: number; adaptive: boolean }) =>
+    invoke<TransferSettings>("set_transfer_settings", req),
+  getMediaThumbnail: (peer: PeerRef, messageId: number) =>
+    invoke<string | null>("get_media_thumbnail", { peer, messageId }),
 };
 
 export function errorText(error: unknown): string {

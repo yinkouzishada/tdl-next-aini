@@ -91,6 +91,7 @@ interface Row {
   etaSeconds: number | null;
   activeWorkers: number;
   targetWorkers: number;
+  rateLimitUntilMs: number | null;
 }
 
 const ACTIVE_STATES = new Set(["Queued", "Resolving", "Running", "WaitingRateLimit"]);
@@ -350,6 +351,7 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
         etaSeconds: null,
         activeWorkers: 0,
         targetWorkers: 0,
+        rateLimitUntilMs: task.rateLimitUntilMs,
       });
     }
     for (const task of Object.values(live)) {
@@ -370,6 +372,7 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
         etaSeconds: task.etaSeconds,
         activeWorkers: task.activeWorkers,
         targetWorkers: task.targetWorkers,
+        rateLimitUntilMs: existing?.rateLimitUntilMs ?? null,
       });
     }
     const weight = (state: string) => {
@@ -537,8 +540,13 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
                       </span>
                       {active ? <span>{formatSpeed(row.bytesPerSec)}</span> : null}
                       {active ? <span>剩余 {formatEta(row.etaSeconds)}</span> : null}
+                      {row.rateLimitUntilMs !== null && row.rateLimitUntilMs > Date.now() ? (
+                        <span className="rate-limit-note">
+                          限速冷却 剩余 {Math.ceil((row.rateLimitUntilMs - Date.now()) / 1000)} 秒
+                        </span>
+                      ) : null}
                       {active && row.targetWorkers > 0 ? (
-                        <span>
+                        <span title="活跃 worker / 目标 worker（目标值受自适应限速影响）">
                           worker {row.activeWorkers}/{row.targetWorkers}
                         </span>
                       ) : null}

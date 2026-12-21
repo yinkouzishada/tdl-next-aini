@@ -146,6 +146,7 @@ fn refreshed_avatar(origin: &OriginRef, photo_id: i64, size: Option<u64>) -> Med
         origin: origin.clone(),
         video_meta: None,
         audio_meta: None,
+        thumbnail: None,
     }
 }
 

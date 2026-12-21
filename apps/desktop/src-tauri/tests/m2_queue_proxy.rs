@@ -153,4 +153,64 @@ async fn queue_history_and_proxy_settings_offline() {
     assert!(auto.effective.contains("直连"), "{}", auto.effective);
     let chats = state.list_chats().await.expect("chats after auto restore");
     assert!(!chats.chats.is_empty());
+
+    // Transfer tuning defaults, validation, persistence and engine rebuild.
+    let tuning = state.get_transfer_settings().await.expect("transfer settings");
+    assert_eq!(tuning.threads, 4);
+    assert_eq!(tuning.limit, 2);
+    assert_eq!(tuning.pool_size, 8);
+    assert!(tuning.adaptive);
+    assert_eq!(tuning.default_threads, 4);
+    assert_eq!(tuning.chunk_size, 524_288);
+
+    let err = state
+        .set_transfer_settings(0, 2, 8, true)
+        .await
+        .expect_err("zero threads must be rejected");
+    assert!(err.contains("1–64"), "{err}");
+
+    let applied = state
+        .set_transfer_settings(8, 3, 16, false)
+        .await
+        .expect("apply tuning");
+    assert_eq!(applied.threads, 8);
+    assert_eq!(applied.limit, 3);
+    assert_eq!(applied.pool_size, 16);
+    assert!(!applied.adaptive);
+    let net = state.get_network_settings().await.expect("net after tuning");
+    assert_eq!(net.threads, 8);
+    assert_eq!(net.limit, 3);
+    assert_eq!(net.pool_size, 16);
+    let saved = std::fs::read_to_string(data_dir.join("desktop.json")).expect("desktop.json");
+    assert!(saved.contains("\"threads\": 8"), "{saved}");
+    assert!(saved.contains("\"adaptive\": false"), "{saved}");
+    let chats = state.list_chats().await.expect("chats after tuning rebuild");
+    assert!(!chats.chats.is_empty());
+
+    // Tuning survives a proxy change (both share desktop.json).
+    let direct = state.set_network_proxy("direct".to_string()).await.expect("direct again");
+    assert_eq!(direct.threads, 8);
+    let tuning = state.get_transfer_settings().await.expect("tuning after proxy");
+    assert_eq!(tuning.limit, 3);
+    assert!(!tuning.adaptive);
+    let saved = std::fs::read_to_string(data_dir.join("desktop.json")).expect("desktop.json");
+    assert!(saved.contains("\"pool_size\": 16"), "{saved}");
+
+    // Bare channel/channel-id links get a localized hint instead of the raw parse error.
+    for (link, expected) in [
+        ("https://t.me/qdx77", "@qdx77"),
+        ("t.me/qdx77/", "频道/群组主页链接"),
+        ("https://t.me/c/1234567890", "缺少消息 ID"),
+    ] {
+        let err = state
+            .preview_download(request(vec![link.to_string()], out_dir.display().to_string()))
+            .await
+            .expect_err("bare channel link must be rejected");
+        assert!(err.contains(expected), "{link}: {err}");
+        let err = state
+            .start_download(request(vec![link.to_string()], out_dir.display().to_string()))
+            .await
+            .expect_err("bare channel link must be rejected on start");
+        assert!(err.contains(expected), "{link}: {err}");
+    }
 }

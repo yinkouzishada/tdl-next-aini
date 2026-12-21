@@ -469,6 +469,10 @@ pub struct MediaSummary {
     pub origin: OriginRef,
     pub video_meta: Option<VideoMeta>,
     pub audio_meta: Option<AudioMeta>,
+    /// Small thumbnail rendition of the media (photo size `m`/`x`/`s`, document thumb),
+    /// kept for GUI previews and never used by download/resume identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<FileLocation>,
 }
 
 /// Message summary returned by protocol queries.

@@ -12,6 +12,7 @@ pub(crate) mod forward;
 pub(crate) mod html;
 pub(crate) mod mime;
 mod rpc_retry;
+pub(crate) mod thumbnail;
 pub(crate) mod up;
 pub(crate) mod update;
 

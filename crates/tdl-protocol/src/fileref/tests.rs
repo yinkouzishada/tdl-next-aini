@@ -327,3 +327,91 @@ fn select_largest_photo_size_prefers_max_area_and_falls_back_to_cached() {
         ("m".to_string(), Some(42))
     );
 }
+
+#[test]
+fn select_thumbnail_size_prefers_m_then_x_then_largest_downloadable_size() {
+    let size = |ty: &str, w: i32, h: i32| {
+        tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+            r#type: ty.to_string(),
+            w,
+            h,
+            size: 1_000,
+        })
+    };
+    let with_m = vec![
+        size("s", 90, 90),
+        size("m", 320, 320),
+        size("x", 800, 800),
+        tl::enums::PhotoSize::PhotoStrippedSize(tl::types::PhotoStrippedSize {
+            r#type: "i".to_string(),
+            bytes: vec![1, 2, 3],
+        }),
+    ];
+    assert_eq!(select_thumbnail_size(&with_m), Some("m".to_string()));
+
+    let without_m = vec![size("s", 90, 90), size("x", 800, 600)];
+    assert_eq!(select_thumbnail_size(&without_m), Some("x".to_string()));
+
+    let only_small = vec![size("s", 90, 90), size("w", 2000, 1500)];
+    assert_eq!(select_thumbnail_size(&only_small), Some("s".to_string()));
+
+    let fallback_largest = vec![size("q", 200, 200), size("z", 400, 300)];
+    assert_eq!(select_thumbnail_size(&fallback_largest), Some("z".to_string()));
+
+    let inline_only = vec![
+        tl::enums::PhotoSize::PhotoStrippedSize(tl::types::PhotoStrippedSize {
+            r#type: "i".to_string(),
+            bytes: vec![1, 2, 3],
+        }),
+        tl::enums::PhotoSize::PhotoCachedSize(tl::types::PhotoCachedSize {
+            r#type: "m".to_string(),
+            w: 320,
+            h: 240,
+            bytes: vec![0u8; 42],
+        }),
+    ];
+    assert_eq!(select_thumbnail_size(&inline_only), None);
+}
+
+#[test]
+fn extract_media_keeps_document_thumbnail_location() {
+    let doc = tl::types::Document {
+        id: 42,
+        access_hash: 99,
+        file_reference: vec![1, 2],
+        date: 0,
+        mime_type: "video/mp4".to_string(),
+        size: 1024,
+        thumbs: Some(vec![tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+            r#type: "m".to_string(),
+            w: 320,
+            h: 180,
+            size: 123,
+        })]),
+        video_thumbs: None,
+        dc_id: 2,
+        attributes: Vec::new(),
+    };
+    let media = tl::enums::MessageMedia::Document(tl::types::MessageMediaDocument {
+        nopremium: false,
+        spoiler: false,
+        video: true,
+        round: false,
+        voice: false,
+        document: Some(tl::enums::Document::Document(doc)),
+        alt_documents: None,
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+    });
+    let summary = extract_media(&media, OriginRef::Unknown).expect("media summary");
+    match summary.thumbnail.expect("thumbnail") {
+        FileLocation::Document {
+            id, thumb_size, ..
+        } => {
+            assert_eq!(id, 42);
+            assert_eq!(thumb_size.as_deref(), Some("m"));
+        }
+        other => panic!("expected document thumbnail location, got {other:?}"),
+    }
+}

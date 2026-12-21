@@ -221,6 +221,7 @@ mod tests {
                         size,
                         video_meta: None,
                         audio_meta: None,
+                        thumbnail: None,
                     }),
                     views: None,
                     forwards: None,
