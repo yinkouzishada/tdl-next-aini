@@ -1,54 +1,189 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
+import { listen } from "@tauri-apps/api/event";
+import AccountsPage from "./pages/AccountsPage";
+import ChatsPage from "./pages/ChatsPage";
+import {
+  IconAccounts,
+  IconChats,
+  IconSettings,
+  IconTransfers,
+} from "./components/Icons";
+import { api, errorText, type BootstrapInfo } from "./lib/api";
+import { accountName, initials } from "./lib/format";
 
-const milestones = [
-  { id: "M0", title: "桌面骨架", detail: "Tauri 2 窗口 + 前端脚手架", state: "done" },
-  { id: "M1", title: "登录与账号", detail: "内嵌引擎、扫码/验证码登录、会话列表", state: "next" },
-  { id: "M2", title: "下载闭环", detail: "新建下载 → 队列 → 续传 → 吞吐曲线", state: "todo" },
-  { id: "M3", title: "聊天与上传", detail: "媒体浏览、上传转发、本地推流", state: "todo" },
-  { id: "M4", title: "安装包", detail: "NSIS 打包、图标与首次启动引导", state: "todo" },
+type PageId = "accounts" | "chats" | "transfers" | "settings";
+
+interface Toast {
+  id: number;
+  text: string;
+  kind: "ok" | "error";
+}
+
+const NAV: {
+  id: PageId;
+  label: string;
+  icon: (p: { size?: number }) => ReactElement;
+  badge?: string;
+  enabled: boolean;
+  title: string;
+  desc: string;
+}[] = [
+  { id: "accounts", label: "账号", icon: IconAccounts, enabled: true, title: "账号", desc: "登录、切换与退出 Telegram 账号" },
+  { id: "chats", label: "会话", icon: IconChats, enabled: true, title: "会话", desc: "浏览可访问的私聊、群组与频道" },
+  { id: "transfers", label: "传输", icon: IconTransfers, badge: "M2", enabled: false, title: "传输队列", desc: "下载 / 上传 / 转发任务与断点续传" },
+  { id: "settings", label: "设置", icon: IconSettings, badge: "M2", enabled: false, title: "设置与诊断", desc: "并发调优、代理、存储与体检" },
 ];
 
-const stateLabel: Record<string, string> = {
-  done: "已完成",
-  next: "下一步",
-  todo: "待开始",
-};
-
 export default function App() {
+  const [page, setPage] = useState<PageId>("accounts");
+  const [boot, setBoot] = useState<BootstrapInfo | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastSeq = useRef(0);
+
   useEffect(() => {
-    document.title = "TDL Next · 就绪";
+    document.title = "TDL Next";
   }, []);
+
+  const pushToast = useCallback((text: string, kind: "ok" | "error" = "ok") => {
+    const id = ++toastSeq.current;
+    setToasts((prev) => [...prev, { id, text, kind }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3800);
+  }, []);
+
+  const refreshBoot = useCallback(async () => {
+    try {
+      const info = await api.bootstrap();
+      setBoot(info);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(errorText(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshBoot();
+    let dispose: (() => void) | undefined;
+    void listen("session://changed", () => {
+      void refreshBoot();
+    }).then((un) => {
+      dispose = un;
+    });
+    return () => {
+      dispose?.();
+    };
+  }, [refreshBoot]);
+
+  const applyBoot = useCallback((info: BootstrapInfo) => {
+    setBoot(info);
+    setLoadError(null);
+  }, []);
+
+  const current = boot?.accounts.find((a) => a.is_current) ?? null;
+  const activeNav = NAV.find((n) => n.id === page) ?? NAV[0];
 
   return (
     <div className="shell">
-      <header className="topbar">
+      <aside className="sidebar">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true" />
-          <span className="brand-name">TDL Next</span>
-          <span className="brand-sub">桌面端</span>
+          <div className="brand-text">
+            <span className="brand-name">TDL Next</span>
+            <span className="brand-sub">桌面端</span>
+          </div>
         </div>
-        <span className="version">v0.1.0 · M0</span>
-      </header>
 
-      <main className="content">
-        <section className="hero">
-          <h1>骨架已就绪</h1>
-          <p>窗口、构建链路与前端脚手架已打通。下一步在 M1 接入 tdl-engine，完成登录与账号管理。</p>
-        </section>
+        <nav className="nav" aria-label="主导航">
+          {NAV.map((item) => {
+            const Icon = item.icon;
+            const active = page === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item${active ? " active" : ""}`}
+                onClick={() => item.enabled && setPage(item.id)}
+                disabled={!item.enabled}
+                aria-current={active ? "page" : undefined}
+                title={item.enabled ? item.desc : `${item.desc}（${item.badge} 阶段开放）`}
+              >
+                <Icon size={18} />
+                <span className="nav-label">{item.label}</span>
+                {item.badge ? <span className="nav-badge">{item.badge}</span> : null}
+              </button>
+            );
+          })}
+        </nav>
 
-        <ol className="milestones">
-          {milestones.map((m) => (
-            <li key={m.id} className={`milestone state-${m.state}`}>
-              <span className="milestone-id">{m.id}</span>
-              <span className="milestone-body">
-                <strong>{m.title}</strong>
-                <small>{m.detail}</small>
+        <div className="sidebar-foot">
+          <div className="status-card">
+            <div className="status-avatar">
+              {boot?.signed_in && current ? initials(accountName(current)) : "?"}
+            </div>
+            <div className="status-text">
+              <strong>{boot?.signed_in && current ? accountName(current) : "未登录"}</strong>
+              <small>{boot ? `命名空间 ${boot.namespace}` : "正在启动引擎…"}</small>
+            </div>
+            <span
+              className={`status-dot${boot?.signed_in ? " on" : ""}`}
+              title={boot?.signed_in ? "已登录" : "未登录"}
+            />
+          </div>
+          <span className="version">v{boot?.version ?? "0.1.0"} · M1</span>
+        </div>
+      </aside>
+
+      <div className="main">
+        <header className="topbar">
+          <div>
+            <h2 className="topbar-title">{activeNav.title}</h2>
+            <p className="topbar-desc">{activeNav.desc}</p>
+          </div>
+          <div className="topbar-right">
+            {boot ? (
+              <span className="ns-pill" title="当前命名空间">
+                <span className={`dot${boot.signed_in ? " on" : ""}`} />
+                {boot.namespace}
+                <small>{boot.signed_in ? "已登录" : "未登录"}</small>
               </span>
-              <span className="milestone-state">{stateLabel[m.state]}</span>
-            </li>
-          ))}
-        </ol>
-      </main>
+            ) : null}
+          </div>
+        </header>
+
+        <main className="content">
+          {page === "accounts" ? (
+            <AccountsPage
+              boot={boot}
+              loadError={loadError}
+              onRefresh={refreshBoot}
+              onBootUpdate={applyBoot}
+              onToast={pushToast}
+            />
+          ) : null}
+          {page === "chats" ? <ChatsPage boot={boot} onGoAccounts={() => setPage("accounts")} /> : null}
+          {page === "transfers" || page === "settings" ? (
+            <div className="page">
+              <div className="card empty-card">
+                <p>
+                  {page === "transfers"
+                    ? "传输队列（新建下载、进度、暂停/取消/续传与吞吐曲线）将在 M2 阶段接入引擎的调度器与事件总线。"
+                    : "设置页（并发调优、代理、数据目录与诊断）将在后续阶段开放。"}
+                </p>
+              </div>
+            </div>
+          ) : null}
+        </main>
+      </div>
+
+      <div className="toasts" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.kind}`}>
+            {t.text}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
