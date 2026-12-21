@@ -47,6 +47,90 @@ function MediaKindIcon({ kind, size = 20 }: { kind: string; size?: number }) {
   return <IconFile size={size} />;
 }
 
+const THUMB_CONCURRENCY = 3;
+let thumbActive = 0;
+const thumbWaiters: Array<() => void> = [];
+
+async function acquireThumbSlot() {
+  if (thumbActive < THUMB_CONCURRENCY) {
+    thumbActive += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    thumbWaiters.push(() => {
+      thumbActive += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseThumbSlot() {
+  thumbActive = Math.max(0, thumbActive - 1);
+  const next = thumbWaiters.shift();
+  if (next) next();
+}
+
+function MediaThumb({ peer, item }: { peer: PeerRef; item: MediaItem }) {
+  const holderRef = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!item.hasThumbnail || url || failed) return;
+    const el = holderRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [item.hasThumbnail, url, failed]);
+
+  useEffect(() => {
+    if (!visible || !item.hasThumbnail || url || failed) return;
+    let cancelled = false;
+    void (async () => {
+      await acquireThumbSlot();
+      try {
+        const data = await api.getMediaThumbnail(peer, item.messageId);
+        if (cancelled) return;
+        if (data) setUrl(data);
+        else setFailed(true);
+      } catch {
+        if (!cancelled) setFailed(true);
+      } finally {
+        releaseThumbSlot();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, item.hasThumbnail, item.messageId, peer, url, failed]);
+
+  return (
+    <div ref={holderRef} className={`media-tile${url ? " has-thumb" : ""}`}>
+      {url ? <img className="media-thumb" src={url} alt="" loading="lazy" draggable={false} /> : <MediaKindIcon kind={item.kind} size={32} />}
+      <span className="media-kind">{mediaKindLabel(item.kind)}</span>
+      {item.kind === "video" && url ? (
+        <span className="media-play" aria-hidden="true">
+          ▶
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 export default function ChatsPage({ boot, onGoAccounts, onToast }: ChatsPageProps) {
   const namespace = boot?.namespace ?? null;
   const signedIn = boot?.signed_in ?? false;
@@ -325,10 +409,7 @@ export default function ChatsPage({ boot, onGoAccounts, onToast }: ChatsPageProp
                       <div className="media-grid">
                         {media.map((item) => (
                           <article key={`${item.messageId}-${item.fileName}`} className={`media-card k-${item.kind}`}>
-                            <div className="media-tile">
-                              <MediaKindIcon kind={item.kind} size={26} />
-                              <span className="media-kind">{mediaKindLabel(item.kind)}</span>
-                            </div>
+                            <MediaThumb peer={selected.peer} item={item} />
                             <div className="media-body">
                               <strong title={item.fileName}>{item.fileName}</strong>
                               <div className="media-meta">

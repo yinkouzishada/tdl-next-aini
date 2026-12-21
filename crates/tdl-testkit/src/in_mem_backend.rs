@@ -161,6 +161,7 @@ impl InMemBackend {
                 },
                 video_meta: None,
                 audio_meta: None,
+                thumbnail: None,
             }),
             views: Some(100),
             forwards: Some(0),

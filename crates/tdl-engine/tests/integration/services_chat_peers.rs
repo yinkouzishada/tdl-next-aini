@@ -624,3 +624,33 @@ async fn unjoined_broadcast_threads_use_discussion_chat_but_group_backlinks_do_n
     engine.shutdown().await.expect("shutdown");
     backend.shutdown().await;
 }
+
+#[tokio::test]
+async fn thumbnail_fetch_downloads_small_rendition_through_media_lane() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0x33, 0x44];
+    let location = cluster.seed_file(7_777, bytes.clone()).await;
+    let (_tmp, engine, _backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let thumb_location = match location {
+        tdl_protocol::FileLocation::Document {
+            dc_id,
+            id,
+            access_hash,
+            file_reference,
+            ..
+        } => tdl_protocol::FileLocation::Document {
+            dc_id,
+            id,
+            access_hash,
+            file_reference,
+            thumb_size: Some("m".to_string()),
+        },
+        other => panic!("seeded file should be a document location, got {other:?}"),
+    };
+    let cancel = engine.cancel_token();
+    let got = tdl_engine::fetch_thumbnail_bytes(&engine, &thumb_location, &cancel)
+        .await
+        .expect("thumbnail fetch");
+    assert_eq!(got, bytes);
+}

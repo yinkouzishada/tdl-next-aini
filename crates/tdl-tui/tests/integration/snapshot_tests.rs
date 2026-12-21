@@ -294,6 +294,7 @@ fn seed_chats(app: &mut TuiApp) {
                     },
                     video_meta: None,
                     audio_meta: None,
+                    thumbnail: None,
                 }),
                 views: None,
                 forwards: None,

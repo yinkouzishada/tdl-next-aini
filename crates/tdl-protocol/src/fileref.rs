@@ -238,6 +238,7 @@ fn peer_photo_summary(
         origin: origin.clone(),
         video_meta: None,
         audio_meta: None,
+        thumbnail: None,
     }
 }
 
@@ -576,6 +577,17 @@ fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<M
                     _ => {}
                 }
             }
+            let thumbnail = doc
+                .thumbs
+                .as_deref()
+                .and_then(select_thumbnail_size)
+                .map(|thumb_size| FileLocation::Document {
+                    dc_id: doc.dc_id,
+                    id: doc.id,
+                    access_hash: doc.access_hash,
+                    file_reference: doc.file_reference.clone(),
+                    thumb_size: Some(thumb_size),
+                });
             Some(MediaSummary {
                 file_name,
                 mime_type: Some(doc.mime_type.clone()),
@@ -590,6 +602,7 @@ fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<M
                 origin,
                 video_meta,
                 audio_meta,
+                thumbnail,
             })
         }
         tl::enums::MessageMedia::Photo(photo_wrap) => {
@@ -597,6 +610,15 @@ fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<M
                 return None;
             };
             let (thumb_size, size) = select_largest_photo_size(&photo.sizes);
+            let thumbnail = select_thumbnail_size(&photo.sizes).map(|small_size| {
+                FileLocation::Photo {
+                    dc_id: photo.dc_id,
+                    id: photo.id,
+                    access_hash: photo.access_hash,
+                    file_reference: photo.file_reference.clone(),
+                    thumb_size: small_size,
+                }
+            });
 
             Some(MediaSummary {
                 file_name: Some(format!("photo_{}.jpg", photo.id)),
@@ -612,10 +634,41 @@ fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<M
                 origin,
                 video_meta: None,
                 audio_meta: None,
+                thumbnail,
             })
         }
         _ => None,
     }
+}
+
+/// Picks a compact thumbnail rendition from a Telegram photo/document size list.
+/// Prefers the 320 px `m` size, then `x`, `s`, and finally the largest inline-capable
+/// `Size`/`Progressive` entry. Inline-only `PhotoStrippedSize`/`PhotoCachedSize` entries
+/// are skipped because their bytes are not addressed through `upload.getFile`.
+fn select_thumbnail_size(sizes: &[tl::enums::PhotoSize]) -> Option<String> {
+    let mut available: Vec<&str> = Vec::new();
+    let mut largest: Option<(&str, i64)> = None;
+    for entry in sizes {
+        let (ty, w, h) = match entry {
+            tl::enums::PhotoSize::Size(ps) => (ps.r#type.as_str(), ps.w, ps.h),
+            tl::enums::PhotoSize::Progressive(ps) => (ps.r#type.as_str(), ps.w, ps.h),
+            _ => continue,
+        };
+        if ty.is_empty() {
+            continue;
+        }
+        available.push(ty);
+        let area = i64::from(w.max(0)).saturating_mul(i64::from(h.max(0)));
+        if largest.is_none_or(|(_, best)| area > best) {
+            largest = Some((ty, area));
+        }
+    }
+    for preferred in ["m", "x", "s", "y", "w"] {
+        if available.iter().any(|ty| *ty == preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    largest.map(|(ty, _)| ty.to_string())
 }
 
 fn select_largest_photo_size(sizes: &[tl::enums::PhotoSize]) -> (String, Option<u64>) {

@@ -2,7 +2,7 @@
 
 基于方案 A：**Tauri 2 + 进程内嵌 `tdl-engine`**。上游 `tdl-next` v0.2.4 作为代码基底，桌面端作为第四个前端接入无头引擎。
 
-当前版本 **v1.0.1**（里程碑 M0–M4 全部完成；v1.0.1 为 64 位 peer 精度修复）。
+当前版本 **v1.0.2**（里程碑 M0–M4 全部完成；v1.0.1 为 64 位 peer 精度修复，v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示）。
 
 ## 目录
 
@@ -40,8 +40,8 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| 版本 | `1.0.1` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
-| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.1_x64-setup.exe` |
+| 版本 | `1.0.2` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
+| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.2_x64-setup.exe` |
 | 安装模式 | `currentUser` | 默认安装到 `%LOCALAPPDATA%\TDL Next`，**无需管理员权限**，注册表写在 HKCU |
 | 语言 | `SimpChinese`、`English` | 按系统语言自动选择，不弹语言选择框 |
 | 压缩 | `lzma` | 安装包体积最小 |
@@ -67,7 +67,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 ```powershell
 # 静默安装到默认目录（当前用户）
-& "TDL Next_1.0.1_x64-setup.exe" /S
+& "TDL Next_1.0.2_x64-setup.exe" /S
 # 静默卸载
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
@@ -96,6 +96,13 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 - **原因**：`PeerRefData.access_hash` 是 64 位整数（真实 Telegram 值几乎都大于 `2^53`）；经 Tauri IPC 的 JSON 以 JavaScript `Number` 过前端时低位被舍入，回传后 `InputPeerChannel/User` 的哈希不匹配，Telegram 返回 400。
 - **修复**：GUI 层新增 `PeerRefDto`，`id` 与 `access_hash` 一律序列化为十进制字符串（反序列化兼容字符串与数字）；`DialogDto.peer`、`list_media`、`download_chat_media` 改用该 DTO；前端 `PeerRef` 类型同步为 `string` / `string | null` 并原样透传，不做 `Number()` 转换。
 - **回归**：`m3_flow` 新增 `access_hash = 7_456_812_345_678_901_234` 的频道种子，断言 IPC JSON 中 `id`/`access_hash` 为字符串、JSON 往返值不变、该频道媒体页可正常读取。
+
+## v1.0.2 新增：缩略图、传输调优与链接提示
+
+- **媒体缩略图**：`MediaSummary` 新增 `thumbnail: Option<FileLocation>`（照片取 320px `m`，实际按 `m > x > s > y > w` 选文档/视频缩略图），`list_media` 的 `MediaItemDto` 增加 `hasThumbnail`；新增引擎函数 `fetch_thumbnail_bytes`（走共享媒体通道、单块 256 KiB、上限 2 MiB），Tauri 命令 `get_media_thumbnail(peer, messageId)` 校验图片魔数后返回 `data:image/{jpeg,png,webp};base64,...` 并做内存缓存（含失败负缓存）。前端媒体卡片用 `MediaThumb` 懒加载（IntersectionObserver + 并发 3 队列），视频显示播放角标，失败回退到渐变图标。
+- **传输调优**：设置页新增「传输调优」卡，可编辑 `threads`（每任务分块并发）、`limit`（同时任务数）、`pool`（每 DC 连接池）与「自适应限速（AIMD）」开关（默认开，关闭后固定并发）；保存到 `<data_dir>/desktop.json` 的 `tuning` 字段并重建引擎（失败自动回滚），下次启动自动应用。新增命令 `get_transfer_settings` / `set_transfer_settings`。传输页显示 `worker 活跃/目标` 与限速冷却倒计时。
+- **裸频道链接提示**：在「新建下载」/预览中输入 `https://t.me/<用户名>`、`https://t.me/c/<id>`、`t.me/s/<用户名>` 或邀请链接时，后端直接给出中文提示（附正确格式示例），不再透出原始 `unrecognized Telegram message path` 报错。
+- **缓存隔离**：切换命名空间时清空媒体与缩略图缓存，避免跨账号串数据；同命名空间重建引擎（代理/调优）保留缓存。
 
 ## 里程碑
 
@@ -185,7 +192,7 @@ cargo test --test m3_flow           # 离线 E2E：会话/媒体分页→聊天�
 ## 已知限制与说明
 
 - **恢复续传范围**：界面的暂停/恢复/取消只支持下载任务；上传、转发/克隆的断点续传依赖引擎按原命令重跑（与上游 TUI 一致）。
-- **并发参数**：设置页的 `threads/limit/pool` 当前为只读展示，由引擎默认值或 `TDLN_*` 环境变量决定；网络代理支持界面修改并持久化。
+- **并发参数**：设置页的「传输调优」可修改 `threads/limit/pool` 与自适应开关并持久化；初始值仍可由 `TDLN_*` 环境变量提供。
 - **代理优先级**：`desktop.json` 中保存的「手动代理 / 直连」优先于启动环境变量；切回「跟随环境」后读取 `TDLN_PROXY`。
 - **真实账号验证**：离线 E2E 覆盖了登录、会话、下载、队列、上传、转发、推流的数据链路；真实 Telegram 账号的扫码登录与限速（FloodWait / FloodPremiumWait）仍取决于本机网络与账号状态。
 - **许可**：AGPL-3.0-only，与上游一致；对外分发衍生作品须开源。
