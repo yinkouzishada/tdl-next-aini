@@ -6,10 +6,9 @@ use crate::state::{
     ActionStartedDto, AuthStep, BootstrapInfo, ChatsPayload, DesktopState, DialogDto,
     DownloadDefaultsDto, DownloadFinishedPayload, DownloadPreviewDto, DownloadRequest,
     ForwardFinishedPayload, ForwardRequest, MediaPageDto, MediaStartedDto, NetworkSettingsDto,
-    PreparedDto, ResumeTransferDto, ServeInfoDto, ServeRequest, StartDownloadDto, TdataInspectDto,
-    TransfersPayload, UploadFinishedPayload, UploadRequest,
+    PeerRefDto, PreparedDto, ResumeTransferDto, ServeInfoDto, ServeRequest, StartDownloadDto,
+    TdataInspectDto, TransfersPayload, UploadFinishedPayload, UploadRequest,
 };
-use tdl_protocol::PeerRefData;
 
 fn emit_session_changed(app: &AppHandle) {
     let _ = app.emit("session://changed", ());
@@ -213,7 +212,7 @@ pub async fn list_dialogs(state: State<'_, DesktopState>) -> Result<Vec<DialogDt
 #[tauri::command]
 pub async fn list_media(
     state: State<'_, DesktopState>,
-    peer: PeerRefData,
+    peer: PeerRefDto,
     before: i32,
 ) -> Result<MediaPageDto, String> {
     state.list_media(peer, before).await
@@ -222,7 +221,7 @@ pub async fn list_media(
 #[tauri::command]
 pub async fn download_chat_media(
     state: State<'_, DesktopState>,
-    peer: PeerRefData,
+    peer: PeerRefDto,
     message_id: i32,
     dir: Option<String>,
 ) -> Result<MediaStartedDto, String> {

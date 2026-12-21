@@ -2,7 +2,7 @@
 
 基于方案 A：**Tauri 2 + 进程内嵌 `tdl-engine`**。上游 `tdl-next` v0.2.4 作为代码基底，桌面端作为第四个前端接入无头引擎。
 
-当前版本 **v1.0.0**（里程碑 M0–M4 全部完成）。
+当前版本 **v1.0.1**（里程碑 M0–M4 全部完成；v1.0.1 为 64 位 peer 精度修复）。
 
 ## 目录
 
@@ -40,8 +40,8 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| 版本 | `1.0.0` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
-| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.0_x64-setup.exe` |
+| 版本 | `1.0.1` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
+| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.1_x64-setup.exe` |
 | 安装模式 | `currentUser` | 默认安装到 `%LOCALAPPDATA%\TDL Next`，**无需管理员权限**，注册表写在 HKCU |
 | 语言 | `SimpChinese`、`English` | 按系统语言自动选择，不弹语言选择框 |
 | 压缩 | `lzma` | 安装包体积最小 |
@@ -67,7 +67,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 ```powershell
 # 静默安装到默认目录（当前用户）
-& "TDL Next_1.0.0_x64-setup.exe" /S
+& "TDL Next_1.0.1_x64-setup.exe" /S
 # 静默卸载
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
@@ -89,6 +89,13 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 3. **开始使用** — 三步上手清单；未登录时提供「去登录 Telegram」直接打开登录向导，已登录时显示「开始使用」，另有「设置代理」入口。
 
 引导可随时用右上角关闭、`Esc` 或「跳过引导」结束；「设置」页底部提供「重新打开引导」。
+
+## v1.0.1 修复：64 位 peer 精度
+
+- **现象**：会话页选择频道 / 超级群 / 私聊时提示「读取会话媒体失败: not found: rpc error 400: CHANNEL_INVALID caused by messages.getHistory」（私聊为同类 `USER_INVALID`），基础群（`Chat`）不受影响。
+- **原因**：`PeerRefData.access_hash` 是 64 位整数（真实 Telegram 值几乎都大于 `2^53`）；经 Tauri IPC 的 JSON 以 JavaScript `Number` 过前端时低位被舍入，回传后 `InputPeerChannel/User` 的哈希不匹配，Telegram 返回 400。
+- **修复**：GUI 层新增 `PeerRefDto`，`id` 与 `access_hash` 一律序列化为十进制字符串（反序列化兼容字符串与数字）；`DialogDto.peer`、`list_media`、`download_chat_media` 改用该 DTO；前端 `PeerRef` 类型同步为 `string` / `string | null` 并原样透传，不做 `Number()` 转换。
+- **回归**：`m3_flow` 新增 `access_hash = 7_456_812_345_678_901_234` 的频道种子，断言 IPC JSON 中 `id`/`access_hash` 为字符串、JSON 往返值不变、该频道媒体页可正常读取。
 
 ## 里程碑
 

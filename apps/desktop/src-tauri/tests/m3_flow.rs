@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use tdl_desktop_lib::state::{
-    AuthStep, DesktopState, ForwardRequest, ServeRequest, UploadRequest,
+    AuthStep, DesktopState, ForwardRequest, PeerRefDto, ServeRequest, UploadRequest,
 };
 use tdl_testkit::{
     MockChannelSpec, MockMessageExtras, MockMessageSpec, MockTelegramCluster,
@@ -52,6 +52,30 @@ async fn chat_media_upload_forward_and_serve_offline() {
             "Dest Channel",
             Some("destchan"),
         ))
+        .await;
+    // A real Telegram channel access_hash is a 64-bit integer far beyond 2^53.
+    // Seeding one here keeps the IPC regression covered.
+    const BIG_ACCESS_HASH: i64 = 7_456_812_345_678_901_234;
+    cluster
+        .seed_channel(MockChannelSpec::broadcast(
+            2003,
+            BIG_ACCESS_HASH,
+            "Big Hash Channel",
+            Some("bighash"),
+        ))
+        .await;
+    cluster
+        .seed_channel_participants(2003, "recent", vec![1001])
+        .await;
+    cluster.seed_file(5001, vec![0x5a; 4096]).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(2003, 10, "big hash media").with_file(5001, "big-clip.bin"),
+            MockMessageExtras {
+                mime_type: Some("application/octet-stream".into()),
+                ..Default::default()
+            },
+        )
         .await;
 
     let dc1_port = *cluster.dc_ports().get("1").expect("mock DC1 port");
@@ -129,6 +153,47 @@ async fn chat_media_upload_forward_and_serve_offline() {
         .await
         .expect_err("unknown media must fail");
     assert!(err.contains("媒体信息已过期"), "{err}");
+
+    // 3b) 64-bit peer fields must cross the JSON-based IPC wire as decimal strings.
+    // Before the fix access_hash was serialized as a JSON number and JavaScript rounded
+    // 7456812345678901234 to 7456812345678901000, so Telegram replied CHANNEL_INVALID.
+    assert_ne!(
+        BIG_ACCESS_HASH as f64 as i64, BIG_ACCESS_HASH,
+        "test constant must exceed JS Number precision"
+    );
+    let dialogs = state.list_dialogs().await.expect("dialogs with big hash");
+    let big = dialogs
+        .iter()
+        .find(|d| d.title == "Big Hash Channel")
+        .expect("big hash channel dialog");
+    assert_eq!(big.peer.id, 2003);
+    assert_eq!(big.peer.access_hash, Some(BIG_ACCESS_HASH));
+    let wire = serde_json::to_value(big).expect("serialize dialog");
+    assert!(
+        wire["peer"]["id"].is_string(),
+        "peer.id must be a string on the wire: {wire}"
+    );
+    assert_eq!(
+        wire["peer"]["access_hash"].as_str(),
+        Some(BIG_ACCESS_HASH.to_string().as_str()),
+        "access_hash must be a decimal string on the wire: {wire}"
+    );
+    let round_trip: PeerRefDto =
+        serde_json::from_str(&serde_json::to_string(&big.peer).expect("serialize peer"))
+            .expect("deserialize peer");
+    assert_eq!(round_trip.access_hash, Some(BIG_ACCESS_HASH));
+    let big_page = state
+        .list_media(round_trip, 0)
+        .await
+        .expect("media page on big hash channel");
+    assert!(
+        big_page
+            .media
+            .iter()
+            .any(|m| m.message_id == 10 && m.file_name == "big-clip.bin"),
+        "big hash channel media missing: {:?}",
+        big_page.media
+    );
 
     // 4) upload a local file to the channel
     let src_file = tmp.path().join("note.txt");

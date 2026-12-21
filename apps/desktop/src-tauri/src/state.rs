@@ -20,7 +20,8 @@ use tdl_engine::{
     UploadOptions, fallback_media_name, inspect_tdata,
 };
 use tdl_protocol::{
-    CodeToken, DialogSummary, GrammersBackend, HistoryQuery, MessageSummary, PeerRefData,
+    CodeToken, DialogSummary, GrammersBackend, HistoryQuery, MessageSummary, PeerIdKind,
+    PeerRefData,
 };
 use tdl_serve::{ServeConfig, ServeHandle, start_serve_session};
 use tdl_storage::{SecretStoreUse, StorageHandle, StorageOptions};
@@ -324,10 +325,107 @@ pub struct TransferNotice {
 
 // ---------- M3: chat dialogs & media ----------
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum I64Repr {
+    Text(String),
+    Signed(i64),
+    Unsigned(u64),
+}
+
+impl I64Repr {
+    fn into_i64<E: serde::de::Error>(self) -> Result<i64, E> {
+        match self {
+            Self::Text(text) => text
+                .trim()
+                .parse::<i64>()
+                .map_err(|err| E::custom(format!("invalid 64-bit integer string {text:?}: {err}"))),
+            Self::Signed(value) => Ok(value),
+            Self::Unsigned(value) => i64::try_from(value)
+                .map_err(|_| E::custom(format!("64-bit integer out of range: {value}"))),
+        }
+    }
+}
+
+/// Serializes `i64` as a decimal string so 64-bit identifiers survive the
+/// JSON-based Tauri IPC boundary (JavaScript `Number` only holds 53 bits of
+/// integer precision). Deserialization accepts both strings and numbers.
+mod decimal_i64 {
+    use super::I64Repr;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        I64Repr::deserialize(deserializer)?.into_i64()
+    }
+}
+
+mod option_decimal_i64 {
+    use super::I64Repr;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<i64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(number) => serializer.serialize_some(&number.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<i64>, D::Error> {
+        match Option::<I64Repr>::deserialize(deserializer)? {
+            Some(repr) => repr.into_i64().map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Peer reference crossing the Tauri IPC boundary.
+///
+/// Telegram channel/user IDs and access hashes are 64-bit integers; a real
+/// `access_hash` almost always exceeds `2^53`, so sending it as a JSON number
+/// would corrupt it in JavaScript and make Telegram answer `CHANNEL_INVALID` /
+/// `USER_INVALID`. Both fields therefore travel as decimal strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRefDto {
+    #[serde(with = "decimal_i64")]
+    pub id: i64,
+    pub kind: PeerIdKind,
+    #[serde(with = "option_decimal_i64")]
+    pub access_hash: Option<i64>,
+}
+
+impl From<PeerRefData> for PeerRefDto {
+    fn from(peer: PeerRefData) -> Self {
+        Self {
+            id: peer.id,
+            kind: peer.kind,
+            access_hash: peer.access_hash,
+        }
+    }
+}
+
+impl From<PeerRefDto> for PeerRefData {
+    fn from(peer: PeerRefDto) -> Self {
+        Self {
+            id: peer.id,
+            kind: peer.kind,
+            access_hash: peer.access_hash,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DialogDto {
-    pub peer: PeerRefData,
+    pub peer: PeerRefDto,
     pub title: String,
     pub username: Option<String>,
     pub is_forum: bool,
@@ -339,7 +437,7 @@ pub struct DialogDto {
 impl From<DialogSummary> for DialogDto {
     fn from(d: DialogSummary) -> Self {
         Self {
-            peer: d.peer,
+            peer: d.peer.into(),
             title: d.title,
             username: d.username,
             is_forum: d.is_forum,
@@ -1555,9 +1653,10 @@ impl DesktopState {
     /// so downloading does not have to refetch them, and returns only media entries.
     pub async fn list_media(
         &self,
-        peer: PeerRefData,
+        peer: PeerRefDto,
         before: i32,
     ) -> Result<MediaPageDto, String> {
+        let peer: PeerRefData = peer.into();
         self.ensure_ready()?;
         let engine = {
             let guard = self.inner.lock().await;
@@ -1606,10 +1705,11 @@ impl DesktopState {
     /// Starts a single-message media download from the cached chat message in the background.
     pub async fn download_chat_media(
         &self,
-        peer: PeerRefData,
+        peer: PeerRefDto,
         message_id: i32,
         dir: Option<String>,
     ) -> Result<MediaStartedDto, String> {
+        let peer: PeerRefData = peer.into();
         self.ensure_ready()?;
         let (engine, namespace) = {
             let guard = self.inner.lock().await;
