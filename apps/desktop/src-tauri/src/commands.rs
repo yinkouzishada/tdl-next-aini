@@ -3,10 +3,13 @@
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
-    AuthStep, BootstrapInfo, ChatsPayload, DesktopState, DownloadDefaultsDto, DownloadFinishedPayload,
-    DownloadPreviewDto, DownloadRequest, NetworkSettingsDto, PreparedDto, ResumeTransferDto,
-    StartDownloadDto, TdataInspectDto, TransfersPayload,
+    ActionStartedDto, AuthStep, BootstrapInfo, ChatsPayload, DesktopState, DialogDto,
+    DownloadDefaultsDto, DownloadFinishedPayload, DownloadPreviewDto, DownloadRequest,
+    ForwardFinishedPayload, ForwardRequest, MediaPageDto, MediaStartedDto, NetworkSettingsDto,
+    PreparedDto, ResumeTransferDto, ServeInfoDto, ServeRequest, StartDownloadDto, TdataInspectDto,
+    TransfersPayload, UploadFinishedPayload, UploadRequest,
 };
+use tdl_protocol::PeerRefData;
 
 fn emit_session_changed(app: &AppHandle) {
     let _ = app.emit("session://changed", ());
@@ -202,6 +205,80 @@ pub async fn set_network_proxy(
     state.set_network_proxy(input).await
 }
 
+#[tauri::command]
+pub async fn list_dialogs(state: State<'_, DesktopState>) -> Result<Vec<DialogDto>, String> {
+    state.list_dialogs().await
+}
+
+#[tauri::command]
+pub async fn list_media(
+    state: State<'_, DesktopState>,
+    peer: PeerRefData,
+    before: i32,
+) -> Result<MediaPageDto, String> {
+    state.list_media(peer, before).await
+}
+
+#[tauri::command]
+pub async fn download_chat_media(
+    state: State<'_, DesktopState>,
+    peer: PeerRefData,
+    message_id: i32,
+    dir: Option<String>,
+) -> Result<MediaStartedDto, String> {
+    state.download_chat_media(peer, message_id, dir).await
+}
+
+#[tauri::command]
+pub async fn start_upload(
+    state: State<'_, DesktopState>,
+    req: UploadRequest,
+) -> Result<ActionStartedDto, String> {
+    state.start_upload(req).await
+}
+
+#[tauri::command]
+pub async fn get_upload_job(
+    state: State<'_, DesktopState>,
+    job_id: String,
+) -> Result<Option<UploadFinishedPayload>, String> {
+    Ok(state.get_upload_job(job_id).await)
+}
+
+#[tauri::command]
+pub async fn start_forward(
+    state: State<'_, DesktopState>,
+    req: ForwardRequest,
+) -> Result<ActionStartedDto, String> {
+    state.start_forward(req).await
+}
+
+#[tauri::command]
+pub async fn get_forward_job(
+    state: State<'_, DesktopState>,
+    job_id: String,
+) -> Result<Option<ForwardFinishedPayload>, String> {
+    Ok(state.get_forward_job(job_id).await)
+}
+
+#[tauri::command]
+pub async fn start_serve(
+    state: State<'_, DesktopState>,
+    req: ServeRequest,
+) -> Result<ServeInfoDto, String> {
+    state.start_serve(req).await
+}
+
+#[tauri::command]
+pub async fn stop_serve(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.stop_serve().await
+}
+
+#[tauri::command]
+pub fn get_serve_info(state: State<'_, DesktopState>) -> Option<ServeInfoDto> {
+    state.get_serve_info()
+}
+
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         get_bootstrap,
@@ -227,5 +304,15 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         resume_transfer,
         get_network_settings,
         set_network_proxy,
+        list_dialogs,
+        list_media,
+        download_chat_media,
+        start_upload,
+        get_upload_job,
+        start_forward,
+        get_forward_job,
+        start_serve,
+        stop_serve,
+        get_serve_info,
     ]
 }

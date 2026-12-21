@@ -113,6 +113,42 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${minutes} 分 ${rest} 秒`;
 }
 
+export function formatUnixDate(sec: number | null | undefined): string {
+  if (!sec) return "—";
+  const date = new Date(sec * 1000);
+  if (Number.isNaN(date.getTime())) return "—";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function mediaKindLabel(kind: string): string {
+  switch (kind) {
+    case "photo":
+    case "image":
+      return "图片";
+    case "video":
+      return "视频";
+    case "audio":
+      return "音频";
+    case "file":
+      return "文件";
+    default:
+      return kind || "媒体";
+  }
+}
+
+export function dialogKindLabel(dialog: {
+  peer: { kind: string };
+  isBroadcast: boolean;
+  isMegagroup: boolean;
+}): string {
+  if (dialog.peer.kind === "User") return "私聊";
+  if (dialog.peer.kind === "Chat") return "群组";
+  if (dialog.isBroadcast) return "频道";
+  if (dialog.isMegagroup) return "超级群组";
+  return "频道";
+}
+
 export function transferStateLabel(state: string): string {
   switch (state) {
     case "Queued":

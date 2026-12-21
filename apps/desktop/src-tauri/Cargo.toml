@@ -19,6 +19,7 @@ tauri = { version = "2", features = [] }
 tdl-core = { path = "../../../crates/tdl-core" }
 tdl-engine = { path = "../../../crates/tdl-engine" }
 tdl-protocol = { path = "../../../crates/tdl-protocol" }
+tdl-serve = { path = "../../../crates/tdl-serve" }
 tdl-storage = { path = "../../../crates/tdl-storage" }
 
 serde = { version = "1", features = ["derive"] }

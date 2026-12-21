@@ -2,6 +2,7 @@
 //! login, account and chat operations as serializable DTOs.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -9,14 +10,19 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tdl_core::{
-    AppConfig, AppProfile, Namespace, ProxyConfig, TransferId, TransferKind, TransferState,
+    AppConfig, AppProfile, MediaDescriptor, Namespace, ProxyConfig, TransferId, TransferKind,
+    TransferState,
 };
 use tdl_engine::{
     AccountSummary, CancelToken, ChatDialogRecord, DownloadOptions, EngineConfig, EngineError,
-    EngineHandle, KernelDownloadRequest, LoginStepOutcome, OpenNamespaceOptions, QrStepOutcome,
-    TdataImportOptions, TdataInspection, TwoFactorChallenge, inspect_tdata,
+    EngineHandle, ForwardMode, ForwardOptions, KernelDownloadRequest, LoginStepOutcome,
+    OpenNamespaceOptions, QrStepOutcome, TdataImportOptions, TdataInspection, TwoFactorChallenge,
+    UploadOptions, fallback_media_name, inspect_tdata,
 };
-use tdl_protocol::{CodeToken, GrammersBackend};
+use tdl_protocol::{
+    CodeToken, DialogSummary, GrammersBackend, HistoryQuery, MessageSummary, PeerRefData,
+};
+use tdl_serve::{ServeConfig, ServeHandle, start_serve_session};
 use tdl_storage::{SecretStoreUse, StorageHandle, StorageOptions};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -316,6 +322,230 @@ pub struct TransferNotice {
     pub message: String,
 }
 
+// ---------- M3: chat dialogs & media ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DialogDto {
+    pub peer: PeerRefData,
+    pub title: String,
+    pub username: Option<String>,
+    pub is_forum: bool,
+    pub is_broadcast: bool,
+    pub is_megagroup: bool,
+    pub noforwards: bool,
+}
+
+impl From<DialogSummary> for DialogDto {
+    fn from(d: DialogSummary) -> Self {
+        Self {
+            peer: d.peer,
+            title: d.title,
+            username: d.username,
+            is_forum: d.is_forum,
+            is_broadcast: d.is_broadcast,
+            is_megagroup: d.is_megagroup,
+            noforwards: d.noforwards,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaItemDto {
+    pub message_id: i32,
+    pub date: i32,
+    pub grouped_id: Option<i64>,
+    pub kind: String,
+    pub file_name: String,
+    pub mime_type: Option<String>,
+    pub size: Option<u64>,
+    pub caption: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPageDto {
+    pub media: Vec<MediaItemDto>,
+    pub scanned: usize,
+    pub next_before: Option<i32>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStartedDto {
+    pub name: String,
+}
+
+// ---------- M3: upload & forward ----------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadRequest {
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub chat: Option<String>,
+    #[serde(default)]
+    pub topic_id: Option<i32>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub photo: bool,
+    #[serde(default)]
+    pub group: bool,
+    #[serde(default)]
+    pub remove: bool,
+    #[serde(default)]
+    pub restart: bool,
+    #[serde(default)]
+    pub include_exts: Vec<String>,
+    #[serde(default)]
+    pub exclude_exts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionStartedDto {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedItemDto {
+    pub source_path: String,
+    pub target_peer_id: i64,
+    pub sent_message_ids: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadFinishedPayload {
+    pub job_id: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub uploaded: Vec<UploadedItemDto>,
+    pub skipped_idempotent: usize,
+    pub removed_files: Vec<String>,
+}
+
+impl UploadFinishedPayload {
+    fn error(job_id: &str, message: String) -> Self {
+        Self {
+            job_id: job_id.to_string(),
+            ok: false,
+            error: Some(message),
+            uploaded: Vec::new(),
+            skipped_idempotent: 0,
+            removed_files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardRequest {
+    pub from: Vec<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub topic_id: Option<i32>,
+    #[serde(default)]
+    pub edit: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub single: bool,
+    #[serde(default)]
+    pub desc: bool,
+    #[serde(default)]
+    pub drop_author: bool,
+    #[serde(default)]
+    pub drop_captions: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardDryRunItemDto {
+    pub from_peer_id: i64,
+    pub to_peer_id: i64,
+    pub to_peer_label: String,
+    pub message_ids: Vec<i32>,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardFinishedPayload {
+    pub job_id: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub forwarded_count: usize,
+    pub cloned_count: usize,
+    pub dry_run_count: usize,
+    pub skipped_deleted: usize,
+    pub sent_message_ids: Vec<i32>,
+    pub dry_run_items: Vec<ForwardDryRunItemDto>,
+}
+
+impl ForwardFinishedPayload {
+    fn error(job_id: &str, message: String) -> Self {
+        Self {
+            job_id: job_id.to_string(),
+            ok: false,
+            error: Some(message),
+            forwarded_count: 0,
+            cloned_count: 0,
+            dry_run_count: 0,
+            skipped_deleted: 0,
+            sent_message_ids: Vec::new(),
+            dry_run_items: Vec::new(),
+        }
+    }
+}
+
+// ---------- M3: local streaming (dl --serve equivalent) ----------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServeRequest {
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub takeout: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServeItemDto {
+    pub url: String,
+    pub dialog_id: i64,
+    pub message_id: i32,
+    pub file_name: String,
+    pub total_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServeInfoDto {
+    pub url: String,
+    pub token: String,
+    pub port: u16,
+    pub allowlist_count: usize,
+    pub namespace: String,
+    pub items: Vec<ServeItemDto>,
+}
+
+struct ServeRuntime {
+    handle: ServeHandle,
+    info: ServeInfoDto,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct GuiSettings {
     #[serde(default)]
@@ -419,6 +649,10 @@ pub struct DesktopState {
     env_proxy: ProxyConfig,
     settings_path: PathBuf,
     saved_proxy: StdMutex<Option<String>>,
+    media_cache: Arc<StdMutex<HashMap<String, MessageSummary>>>,
+    upload_jobs: Arc<StdMutex<HashMap<String, UploadFinishedPayload>>>,
+    forward_jobs: Arc<StdMutex<HashMap<String, ForwardFinishedPayload>>>,
+    serve: StdMutex<Option<ServeRuntime>>,
 }
 
 fn map_err(context: &str, err: impl std::fmt::Display) -> String {
@@ -443,6 +677,10 @@ impl DesktopState {
                 env_proxy: ProxyConfig::Direct,
                 settings_path: PathBuf::new(),
                 saved_proxy: StdMutex::new(None),
+                media_cache: Arc::new(StdMutex::new(HashMap::new())),
+                upload_jobs: Arc::new(StdMutex::new(HashMap::new())),
+                forward_jobs: Arc::new(StdMutex::new(HashMap::new())),
+                serve: StdMutex::new(None),
             },
         }
     }
@@ -529,6 +767,10 @@ impl DesktopState {
             env_proxy,
             settings_path,
             saved_proxy: StdMutex::new(saved_proxy),
+            media_cache: Arc::new(StdMutex::new(HashMap::new())),
+            upload_jobs: Arc::new(StdMutex::new(HashMap::new())),
+            forward_jobs: Arc::new(StdMutex::new(HashMap::new())),
+            serve: StdMutex::new(None),
         })
     }
 
@@ -620,6 +862,7 @@ impl DesktopState {
     }
 
     async fn rebind(&self, inner: &mut Inner, target: &Namespace) -> Result<(), String> {
+        self.stop_serve_internal().await;
         let (engine, backend) = inner
             .engine
             .reopen_for_namespace(target, &self.base_profile, self.ntp.clone(), &inner.cancel)
@@ -639,6 +882,7 @@ impl DesktopState {
 
     pub async fn logout_current(&self) -> Result<BootstrapInfo, String> {
         self.ensure_ready()?;
+        self.stop_serve_internal().await;
         let mut guard = self.inner.lock().await;
         let inner = guard.as_mut().ok_or("引擎未初始化")?;
         inner
@@ -1207,6 +1451,7 @@ impl DesktopState {
     /// is persisted in `<data_dir>/desktop.json`.
     pub async fn set_network_proxy(&self, input: String) -> Result<NetworkSettingsDto, String> {
         self.ensure_ready()?;
+        self.stop_serve_internal().await;
         let trimmed = input.trim();
         let (new_saved, target_proxy) = if trimmed.is_empty() {
             (None, self.env_proxy.clone())
@@ -1287,6 +1532,493 @@ impl DesktopState {
             let _ = handle.shutdown().await;
         }
         Ok(())
+    }
+
+    // ---------- M3: dialogs & media ----------
+
+    pub async fn list_dialogs(&self) -> Result<Vec<DialogDto>, String> {
+        self.ensure_ready()?;
+        let engine = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            Arc::clone(&inner.engine)
+        };
+        let cancel = engine.cancel_token();
+        let dialogs = engine
+            .list_dialogs(&cancel)
+            .await
+            .map_err(|e| map_err("获取会话列表失败（若尚未登录，请先在账号页登录）", e))?;
+        Ok(dialogs.into_iter().map(DialogDto::from).collect())
+    }
+
+    /// Reads one page of recent messages for `peer`, keeps media messages in a small cache
+    /// so downloading does not have to refetch them, and returns only media entries.
+    pub async fn list_media(
+        &self,
+        peer: PeerRefData,
+        before: i32,
+    ) -> Result<MediaPageDto, String> {
+        self.ensure_ready()?;
+        let engine = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            Arc::clone(&inner.engine)
+        };
+        let cancel = engine.cancel_token();
+        let query = HistoryQuery {
+            offset_id: before,
+            limit: 50,
+            ..HistoryQuery::default()
+        };
+        let messages = engine
+            .get_history(&peer, query, &cancel)
+            .await
+            .map_err(|e| map_err("读取会话媒体失败", e))?;
+        let scanned = messages.len();
+        let mut last_id = None;
+        let mut media_items = Vec::new();
+        let mut to_cache = Vec::new();
+        for msg in &messages {
+            last_id = Some(msg.id);
+            if let Some(media) = &msg.media {
+                media_items.push(media_item_dto(msg, media));
+                to_cache.push((media_cache_key(&peer, msg.id), msg.clone()));
+            }
+        }
+        {
+            let mut cache = self.media_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.len() > 4000 {
+                cache.clear();
+            }
+            for (key, msg) in to_cache {
+                cache.insert(key, msg);
+            }
+        }
+        let has_more = scanned >= 50;
+        Ok(MediaPageDto {
+            media: media_items,
+            scanned,
+            next_before: if has_more { last_id } else { None },
+            has_more,
+        })
+    }
+
+    /// Starts a single-message media download from the cached chat message in the background.
+    pub async fn download_chat_media(
+        &self,
+        peer: PeerRefData,
+        message_id: i32,
+        dir: Option<String>,
+    ) -> Result<MediaStartedDto, String> {
+        self.ensure_ready()?;
+        let (engine, namespace) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            (Arc::clone(&inner.engine), inner.namespace.clone())
+        };
+        let msg = {
+            let cache = self.media_cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache
+                .get(&media_cache_key(&peer, message_id))
+                .cloned()
+                .ok_or("媒体信息已过期或尚未加载，请重新打开该会话")?
+        };
+        let media_summary = msg.media.as_ref().ok_or("该消息没有媒体附件")?;
+        let raw_name = media_summary
+            .file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback_media_name(media_summary, ".unknown"));
+        let safe_name = sanitize_component(&raw_name);
+        let media = MediaDescriptor::try_from(msg).map_err(|e| map_err("无法解析媒体信息", e))?;
+        let base_dir = dir
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_download_dir);
+        let request = KernelDownloadRequest {
+            task_id: None,
+            namespace,
+            media,
+            base_dir,
+            relative_path: PathBuf::from(&safe_name),
+            create_base_dir: true,
+            overwrite: false,
+            restart: false,
+            pause_on_cancel: true,
+            takeout: None,
+        };
+        let cancel = engine.cancel_token();
+        let app = self.app.get().cloned();
+        let task_name = safe_name.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = engine.run_download(request, cancel).await
+                && !err.is_canceled()
+                && let Some(app) = app
+            {
+                let _ = app.emit(
+                    "transfer://notice",
+                    TransferNotice {
+                        task_id: "chat-media".to_string(),
+                        message: format!("下载「{task_name}」失败：{err}"),
+                    },
+                );
+            }
+        });
+        Ok(MediaStartedDto { name: safe_name })
+    }
+
+    // ---------- M3: upload & forward ----------
+
+    pub async fn start_upload(&self, req: UploadRequest) -> Result<ActionStartedDto, String> {
+        self.ensure_ready()?;
+        let paths: Vec<PathBuf> = req
+            .paths
+            .iter()
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if paths.is_empty() {
+            return Err("请至少填写一个本地文件或目录路径".to_string());
+        }
+        let include_exts = normalize_exts(&req.include_exts);
+        let exclude_exts = normalize_exts(&req.exclude_exts);
+        if !include_exts.is_empty() && !exclude_exts.is_empty() {
+            return Err("「只上传这些扩展名」和「排除这些扩展名」不能同时使用".to_string());
+        }
+        let (engine, namespace) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            (Arc::clone(&inner.engine), inner.namespace.clone())
+        };
+        let options = UploadOptions {
+            namespace,
+            paths,
+            include_exts,
+            exclude_exts,
+            chat: nonempty(req.chat),
+            topic_id: req.topic_id.filter(|v| *v >= 0),
+            caption: nonempty(req.caption),
+            photo: req.photo,
+            group: req.group,
+            remove: req.remove,
+            restart: req.restart,
+        };
+        let job_id = format!("up-{}", self.job_seq.fetch_add(1, Ordering::Relaxed) + 1);
+        let cancel = CancelToken::new();
+        let jobs = Arc::clone(&self.upload_jobs);
+        let app = self.app.get().cloned();
+        let task_job_id = job_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let payload = match engine.submit_upload(options, cancel).await {
+                Ok(summary) => UploadFinishedPayload {
+                    job_id: task_job_id.clone(),
+                    ok: true,
+                    error: None,
+                    uploaded: summary
+                        .uploaded
+                        .into_iter()
+                        .map(|item| UploadedItemDto {
+                            source_path: item.source_path.display().to_string(),
+                            target_peer_id: item.target.id,
+                            sent_message_ids: item.sent_message_ids,
+                        })
+                        .collect(),
+                    skipped_idempotent: summary.skipped_idempotent,
+                    removed_files: summary
+                        .removed_files
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                },
+                Err(EngineError::Canceled) => {
+                    UploadFinishedPayload::error(&task_job_id, "已取消上传".to_string())
+                }
+                Err(err) => {
+                    UploadFinishedPayload::error(&task_job_id, format!("上传失败：{err}"))
+                }
+            };
+            {
+                let mut guard = jobs.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.len() > 64 {
+                    guard.clear();
+                }
+                guard.insert(task_job_id.clone(), payload.clone());
+            }
+            if let Some(app) = app {
+                let _ = app.emit("upload://finished", &payload);
+            }
+        });
+        Ok(ActionStartedDto { job_id })
+    }
+
+    pub async fn get_upload_job(&self, job_id: String) -> Option<UploadFinishedPayload> {
+        let jobs = self.upload_jobs.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.get(&job_id).cloned()
+    }
+
+    pub async fn start_forward(&self, req: ForwardRequest) -> Result<ActionStartedDto, String> {
+        self.ensure_ready()?;
+        let from: Vec<String> = req
+            .from
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if from.is_empty() {
+            return Err("请至少填写一个来源链接或导出 JSON 路径".to_string());
+        }
+        let mode = match req.mode.as_deref().map(str::trim).unwrap_or("direct") {
+            "" | "direct" => ForwardMode::Direct,
+            "clone" => ForwardMode::Clone,
+            other => return Err(format!("不支持的转发模式：{other}")),
+        };
+        let (engine, namespace) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            (Arc::clone(&inner.engine), inner.namespace.clone())
+        };
+        let options = ForwardOptions {
+            namespace,
+            from,
+            to: nonempty(req.to),
+            topic_id: req.topic_id.filter(|v| *v >= 0),
+            edit: nonempty(req.edit),
+            mode,
+            silent: req.silent,
+            dry_run: req.dry_run,
+            single: req.single,
+            desc: req.desc,
+            drop_author: req.drop_author,
+            drop_captions: req.drop_captions,
+        };
+        let job_id = format!("fwd-{}", self.job_seq.fetch_add(1, Ordering::Relaxed) + 1);
+        let cancel = CancelToken::new();
+        let jobs = Arc::clone(&self.forward_jobs);
+        let app = self.app.get().cloned();
+        let task_job_id = job_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let payload = match engine.submit_forward(options, cancel).await {
+                Ok(summary) => ForwardFinishedPayload {
+                    job_id: task_job_id.clone(),
+                    ok: true,
+                    error: None,
+                    forwarded_count: summary.forwarded_count,
+                    cloned_count: summary.cloned_count,
+                    dry_run_count: summary.dry_run_count,
+                    skipped_deleted: summary.skipped_deleted,
+                    sent_message_ids: summary.sent_message_ids,
+                    dry_run_items: summary
+                        .dry_run_items
+                        .into_iter()
+                        .map(|item| ForwardDryRunItemDto {
+                            from_peer_id: item.from_peer_id,
+                            to_peer_id: item.to_peer_id,
+                            to_peer_label: item.to_peer_label,
+                            message_ids: item.message_ids,
+                            mode: item.mode.as_str().to_string(),
+                        })
+                        .collect(),
+                },
+                Err(EngineError::Canceled) => {
+                    ForwardFinishedPayload::error(&task_job_id, "已取消转发".to_string())
+                }
+                Err(err) => {
+                    ForwardFinishedPayload::error(&task_job_id, format!("转发失败：{err}"))
+                }
+            };
+            {
+                let mut guard = jobs.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.len() > 64 {
+                    guard.clear();
+                }
+                guard.insert(task_job_id.clone(), payload.clone());
+            }
+            if let Some(app) = app {
+                let _ = app.emit("forward://finished", &payload);
+            }
+        });
+        Ok(ActionStartedDto { job_id })
+    }
+
+    pub async fn get_forward_job(&self, job_id: String) -> Option<ForwardFinishedPayload> {
+        let jobs = self.forward_jobs.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.get(&job_id).cloned()
+    }
+
+    // ---------- M3: local serve streaming ----------
+
+    pub async fn start_serve(&self, req: ServeRequest) -> Result<ServeInfoDto, String> {
+        self.ensure_ready()?;
+        if self
+            .serve
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            return Err("已有推流会话在运行，请先停止".to_string());
+        }
+        let sources: Vec<String> = req
+            .sources
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if sources.is_empty() {
+            return Err("请填写要推流播放的消息链接或导出 JSON 路径".to_string());
+        }
+        let (engine, namespace) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            (Arc::clone(&inner.engine), inner.namespace.clone())
+        };
+        let cancel = engine.cancel_token();
+        let session = engine
+            .prepare_serve_session(&sources, req.takeout, &cancel)
+            .await
+            .map_err(|e| map_err("解析推流来源失败（需已登录）", e))?;
+        let port = req.port.filter(|p| *p > 0).unwrap_or(8080);
+        let cfg = ServeConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            allow_non_loopback: false,
+            namespace: namespace.clone(),
+            ..ServeConfig::default()
+        };
+        let handle = start_serve_session((*engine).clone(), session, cfg)
+            .await
+            .map_err(|e| map_err("启动本地推流服务失败", e))?;
+        let base_url = handle.base_url();
+        let items: Vec<ServeItemDto> = handle
+            .allowlist()
+            .list()
+            .iter()
+            .map(|entry| ServeItemDto {
+                url: format!("{base_url}/{}/{}", entry.dialog_id, entry.message_id),
+                dialog_id: entry.dialog_id,
+                message_id: entry.message_id,
+                file_name: entry.file_name.clone(),
+                total_size: entry.total_size,
+            })
+            .collect();
+        let info = ServeInfoDto {
+            url: base_url,
+            token: handle.token().as_str().to_string(),
+            port: handle.local_addr().port(),
+            allowlist_count: items.len(),
+            namespace: namespace.to_string(),
+            items,
+        };
+        *self.serve.lock().unwrap_or_else(|p| p.into_inner()) = Some(ServeRuntime {
+            handle,
+            info: info.clone(),
+        });
+        Ok(info)
+    }
+
+    pub async fn stop_serve(&self) -> Result<(), String> {
+        let runtime = self.serve.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(runtime) = runtime {
+            runtime
+                .handle
+                .shutdown()
+                .await
+                .map_err(|e| map_err("停止推流服务失败", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn get_serve_info(&self) -> Option<ServeInfoDto> {
+        self.serve
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|runtime| runtime.info.clone())
+    }
+
+    async fn stop_serve_internal(&self) {
+        let runtime = self.serve.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(runtime) = runtime {
+            let _ = runtime.handle.shutdown().await;
+        }
+    }
+}
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn media_cache_key(peer: &PeerRefData, message_id: i32) -> String {
+    format!("{:?}:{}:{}", peer.kind, peer.id, message_id)
+}
+
+fn media_kind(media: &tdl_protocol::MediaSummary) -> &'static str {
+    if matches!(media.location, tdl_protocol::FileLocation::Photo { .. }) {
+        return "photo";
+    }
+    let mime = media
+        .mime_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if mime.starts_with("video/") {
+        "video"
+    } else if mime.starts_with("audio/") {
+        "audio"
+    } else if mime.starts_with("image/") {
+        "image"
+    } else {
+        "file"
+    }
+}
+
+fn media_item_dto(msg: &MessageSummary, media: &tdl_protocol::MediaSummary) -> MediaItemDto {
+    let file_name = media
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback_media_name(media, ".unknown"));
+    let caption: String = msg.text.chars().take(200).collect();
+    MediaItemDto {
+        message_id: msg.id,
+        date: msg.date,
+        grouped_id: msg.grouped_id,
+        kind: media_kind(media).to_string(),
+        file_name,
+        mime_type: media.mime_type.clone(),
+        size: media.size,
+        caption,
+    }
+}
+
+fn sanitize_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' || (c as u32) < 0x20 {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    let limited: String = trimmed.chars().take(180).collect();
+    let final_name = limited.trim().trim_matches('.').trim();
+    if final_name.is_empty() {
+        "download.bin".to_string()
+    } else {
+        final_name.to_string()
     }
 }
 

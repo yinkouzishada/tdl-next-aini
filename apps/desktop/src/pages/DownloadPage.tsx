@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { IconRefresh } from "../components/Icons";
+import ServePanel from "../components/ServePanel";
 import {
   api,
   errorText,
@@ -414,6 +415,8 @@ export default function DownloadPage({ boot, onGoAccounts, onToast }: DownloadPa
           读取默认配置失败：{defaultsError}
         </div>
       ) : null}
+
+      <ServePanel signedIn={signedIn} namespace={namespace} onToast={onToast} />
 
       <form className="card download-form" onSubmit={(e) => e.preventDefault()}>
         <section className="form-section">

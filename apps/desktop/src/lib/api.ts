@@ -49,24 +49,131 @@ export interface TdataInspectDto {
   accounts: { index: number; user_id: number; main_dc: number }[];
 }
 
-export interface ChatTopic {
+export interface PeerRef {
   id: number;
+  kind: "User" | "Chat" | "Channel";
+  access_hash: number | null;
+}
+
+export interface DialogDto {
+  peer: PeerRef;
   title: string;
+  username: string | null;
+  isForum: boolean;
+  isBroadcast: boolean;
+  isMegagroup: boolean;
+  noforwards: boolean;
 }
 
-export interface ChatDialogRecord {
-  id: number;
-  target: string;
-  type: string;
-  visible_name: string;
-  username?: string;
-  topics?: ChatTopic[];
-  topics_error?: string;
+export interface MediaItem {
+  messageId: number;
+  date: number;
+  groupedId: number | null;
+  kind: "photo" | "image" | "video" | "audio" | "file" | string;
+  fileName: string;
+  mimeType: string | null;
+  size: number | null;
+  caption: string;
 }
 
-export interface ChatsPayload {
+export interface MediaPage {
+  media: MediaItem[];
+  scanned: number;
+  nextBefore: number | null;
+  hasMore: boolean;
+}
+
+export interface MediaStarted {
+  name: string;
+}
+
+export interface UploadRequest {
+  paths: string[];
+  chat?: string | null;
+  topicId?: number | null;
+  caption?: string | null;
+  photo: boolean;
+  group: boolean;
+  remove: boolean;
+  restart: boolean;
+  includeExts: string[];
+  excludeExts: string[];
+}
+
+export interface ActionStarted {
+  jobId: string;
+}
+
+export interface UploadedItem {
+  sourcePath: string;
+  targetPeerId: number;
+  sentMessageIds: number[];
+}
+
+export interface UploadFinished {
+  jobId: string;
+  ok: boolean;
+  error: string | null;
+  uploaded: UploadedItem[];
+  skippedIdempotent: number;
+  removedFiles: string[];
+}
+
+export interface ForwardRequest {
+  from: string[];
+  to?: string | null;
+  topicId?: number | null;
+  edit?: string | null;
+  mode?: "direct" | "clone";
+  silent: boolean;
+  single: boolean;
+  desc: boolean;
+  dropAuthor: boolean;
+  dropCaptions: boolean;
+  dryRun: boolean;
+}
+
+export interface ForwardDryRunItem {
+  fromPeerId: number;
+  toPeerId: number;
+  toPeerLabel: string;
+  messageIds: number[];
+  mode: string;
+}
+
+export interface ForwardFinished {
+  jobId: string;
+  ok: boolean;
+  error: string | null;
+  forwardedCount: number;
+  clonedCount: number;
+  dryRunCount: number;
+  skippedDeleted: number;
+  sentMessageIds: number[];
+  dryRunItems: ForwardDryRunItem[];
+}
+
+export interface ServeRequest {
+  sources: string[];
+  port?: number | null;
+  takeout: boolean;
+}
+
+export interface ServeItem {
+  url: string;
+  dialogId: number;
+  messageId: number;
+  fileName: string;
+  totalSize: number;
+}
+
+export interface ServeInfo {
+  url: string;
+  token: string;
+  port: number;
+  allowlistCount: number;
   namespace: string;
-  chats: ChatDialogRecord[];
+  items: ServeItem[];
 }
 
 export interface DownloadDefaults {
@@ -215,7 +322,17 @@ export const api = {
     userId: number | null;
     logoutDesktop: boolean;
   }) => invoke<AuthStep>("import_desktop", args),
-  listChats: () => invoke<ChatsPayload>("list_chats"),
+  listDialogs: () => invoke<DialogDto[]>("list_dialogs"),
+  listMedia: (peer: PeerRef, before: number) => invoke<MediaPage>("list_media", { peer, before }),
+  downloadChatMedia: (peer: PeerRef, messageId: number, dir: string | null) =>
+    invoke<MediaStarted>("download_chat_media", { peer, messageId, dir }),
+  startUpload: (req: UploadRequest) => invoke<ActionStarted>("start_upload", { req }),
+  getUploadJob: (jobId: string) => invoke<UploadFinished | null>("get_upload_job", { jobId }),
+  startForward: (req: ForwardRequest) => invoke<ActionStarted>("start_forward", { req }),
+  getForwardJob: (jobId: string) => invoke<ForwardFinished | null>("get_forward_job", { jobId }),
+  startServe: (req: ServeRequest) => invoke<ServeInfo>("start_serve", { req }),
+  stopServe: () => invoke<void>("stop_serve"),
+  getServeInfo: () => invoke<ServeInfo | null>("get_serve_info"),
   downloadDefaults: () => invoke<DownloadDefaults>("get_download_defaults"),
   previewDownload: (req: DownloadRequest) => invoke<DownloadPreview>("preview_download", { req }),
   startDownload: (req: DownloadRequest) => invoke<StartDownload>("start_download", { req }),
