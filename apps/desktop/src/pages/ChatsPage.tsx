@@ -1,37 +1,83 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { IconRefresh, IconSearch } from "../components/Icons";
-import { api, errorText, type BootstrapInfo, type ChatDialogRecord } from "../lib/api";
-import { chatTypeLabel, initials } from "../lib/format";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  IconAudio,
+  IconFile,
+  IconImage,
+  IconRefresh,
+  IconSearch,
+  IconTransfers,
+  IconVideo,
+} from "../components/Icons";
+import {
+  api,
+  errorText,
+  type BootstrapInfo,
+  type DialogDto,
+  type MediaItem,
+  type PeerRef,
+} from "../lib/api";
+import {
+  dialogKindLabel,
+  formatBytes,
+  formatUnixDate,
+  initials,
+  mediaKindLabel,
+} from "../lib/format";
 
 interface ChatsPageProps {
   boot: BootstrapInfo | null;
   onGoAccounts: () => void;
+  onToast: (text: string, kind?: "ok" | "error") => void;
 }
 
-const filterOrder = ["private", "group", "supergroup", "channel", "bot"];
+type TypeFilter = "all" | "user" | "group" | "channel" | "forum";
 
-export default function ChatsPage({ boot, onGoAccounts }: ChatsPageProps) {
-  const [chats, setChats] = useState<ChatDialogRecord[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("all");
-  const [loadedAt, setLoadedAt] = useState<number | null>(null);
+function dialogTypeId(d: DialogDto): Exclude<TypeFilter, "all"> {
+  if (d.peer.kind === "User") return "user";
+  if (d.isForum) return "forum";
+  if (d.peer.kind === "Channel" && !d.isBroadcast) return "group";
+  if (d.peer.kind === "Chat") return "group";
+  return "channel";
+}
 
+function MediaKindIcon({ kind, size = 20 }: { kind: string; size?: number }) {
+  if (kind === "photo" || kind === "image") return <IconImage size={size} />;
+  if (kind === "video") return <IconVideo size={size} />;
+  if (kind === "audio") return <IconAudio size={size} />;
+  return <IconFile size={size} />;
+}
+
+export default function ChatsPage({ boot, onGoAccounts, onToast }: ChatsPageProps) {
   const namespace = boot?.namespace ?? null;
   const signedIn = boot?.signed_in ?? false;
 
-  const load = useCallback(async () => {
+  const [dialogs, setDialogs] = useState<DialogDto[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<TypeFilter>("all");
+
+  const [selected, setSelected] = useState<DialogDto | null>(null);
+  const selectedRef = useRef<DialogDto | null>(null);
+  const [media, setMedia] = useState<MediaItem[]>([]);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaMore, setMediaMore] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [scanned, setScanned] = useState(0);
+  const [nextBefore, setNextBefore] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [downloadBusy, setDownloadBusy] = useState<number | null>(null);
+
+  const loadDialogs = useCallback(async () => {
     if (!signedIn) {
-      setChats(null);
+      setDialogs(null);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const payload = await api.listChats();
-      setChats(payload.chats);
-      setLoadedAt(Date.now());
+      const list = await api.listDialogs();
+      setDialogs(list);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -40,48 +86,99 @@ export default function ChatsPage({ boot, onGoAccounts }: ChatsPageProps) {
   }, [signedIn]);
 
   useEffect(() => {
-    setChats(null);
+    setDialogs(null);
     setError(null);
+    setSelected(null);
+    selectedRef.current = null;
+    setMedia([]);
+    setMediaError(null);
     setQuery("");
     setFilter("all");
-    if (signedIn) void load();
-  }, [namespace, signedIn, load]);
+    if (signedIn) void loadDialogs();
+  }, [namespace, signedIn, loadDialogs]);
+
+  const loadMedia = useCallback(
+    async (dialog: DialogDto, before: number, append: boolean) => {
+      if (append) {
+        setMediaMore(true);
+      } else {
+        setMediaLoading(true);
+        setMedia([]);
+        setNextBefore(null);
+        setHasMore(false);
+        setScanned(0);
+      }
+      setMediaError(null);
+      try {
+        const page = await api.listMedia(dialog.peer, before);
+        if (selectedRef.current !== dialog) return;
+        setMedia((prev) => (append ? [...prev, ...page.media] : page.media));
+        setScanned((prev) => (append ? prev + page.scanned : page.scanned));
+        setNextBefore(page.nextBefore);
+        setHasMore(page.hasMore && page.nextBefore !== null);
+      } catch (err) {
+        if (selectedRef.current === dialog) setMediaError(errorText(err));
+      } finally {
+        if (selectedRef.current === dialog) {
+          setMediaLoading(false);
+          setMediaMore(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const selectDialog = (dialog: DialogDto) => {
+    selectedRef.current = dialog;
+    setSelected(dialog);
+    void loadMedia(dialog, 0, false);
+  };
 
   const filters = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const chat of chats ?? []) counts.set(chat.type, (counts.get(chat.type) ?? 0) + 1);
-    const keys = Array.from(counts.keys()).sort((a, b) => {
-      const ia = filterOrder.indexOf(a);
-      const ib = filterOrder.indexOf(b);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-    return [
-      { id: "all", label: "全部", count: chats?.length ?? 0 },
-      ...keys.map((key) => ({ id: key, label: chatTypeLabel(key), count: counts.get(key) ?? 0 })),
+    const counts: Record<string, number> = { all: dialogs?.length ?? 0, user: 0, group: 0, channel: 0, forum: 0 };
+    for (const d of dialogs ?? []) counts[dialogTypeId(d)] += 1;
+    const items: { id: TypeFilter; label: string }[] = [
+      { id: "all", label: "全部" },
+      { id: "user", label: "私聊" },
+      { id: "group", label: "群组" },
+      { id: "channel", label: "频道" },
+      { id: "forum", label: "论坛" },
     ];
-  }, [chats]);
+    return items.map((item) => ({ ...item, count: counts[item.id] ?? 0 }));
+  }, [dialogs]);
 
-  const visible = useMemo(() => {
+  const visibleDialogs = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (chats ?? []).filter((chat) => {
-      if (filter !== "all" && chat.type !== filter) return false;
+    return (dialogs ?? []).filter((d) => {
+      if (filter !== "all" && dialogTypeId(d) !== filter) return false;
       if (!q) return true;
-      const haystack = [chat.visible_name, chat.username ?? "", String(chat.id), chat.target]
-        .join(" ")
-        .toLowerCase();
+      const haystack = [d.title, d.username ?? "", String(d.peer.id), d.peer.kind].join(" ").toLowerCase();
       return haystack.includes(q);
     });
-  }, [chats, filter, query]);
+  }, [dialogs, filter, query]);
+
+  const downloadMedia = async (item: MediaItem) => {
+    if (!selected) return;
+    setDownloadBusy(item.messageId);
+    try {
+      const started = await api.downloadChatMedia(selected.peer as PeerRef, item.messageId, null);
+      onToast(`已开始下载「${started.name}」到默认下载目录，进度见「传输」页`);
+    } catch (err) {
+      onToast(errorText(err), "error");
+    } finally {
+      setDownloadBusy(null);
+    }
+  };
 
   return (
     <div className="page">
       <div className="page-head">
         <div>
-          <h1>会话</h1>
-          <p>当前账号可访问的私聊、群组与频道；浏览媒体与下载将在下一阶段接入。</p>
+          <h1>会话与媒体</h1>
+          <p>选择一个会话，浏览最近消息里的图片、视频、音频与文件，点「下载」即可保存到默认下载目录。</p>
         </div>
         <div className="page-actions">
-          <button type="button" className="btn ghost" onClick={() => void load()} disabled={!signedIn || loading}>
+          <button type="button" className="btn ghost" onClick={() => void loadDialogs()} disabled={!signedIn || loading}>
             <IconRefresh size={16} />
             {loading ? "获取中…" : "刷新会话"}
           </button>
@@ -90,94 +187,188 @@ export default function ChatsPage({ boot, onGoAccounts }: ChatsPageProps) {
 
       {!signedIn ? (
         <div className="card empty-card">
-          <p>当前命名空间 {namespace ?? "default"} 还没有登录，无法读取会话。</p>
+          <p>当前命名空间 {namespace ?? "default"} 还没有登录，无法读取会话与媒体。</p>
           <button type="button" className="btn primary" onClick={onGoAccounts}>
             去账号页登录
           </button>
         </div>
       ) : (
         <>
-          <div className="toolbar">
-            <div className="search-box">
-              <IconSearch size={16} />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索名称、@username、ID 或 target"
-                spellCheck={false}
-              />
-              {query ? (
-                <button type="button" className="clear-btn" onClick={() => setQuery("")} aria-label="清空搜索">
-                  ×
-                </button>
-              ) : null}
-            </div>
-            <div className="chip-row" role="tablist" aria-label="按类型筛选">
-              {filters.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === item.id}
-                  className={`filter-chip${filter === item.id ? " active" : ""}`}
-                  onClick={() => setFilter(item.id)}
-                >
-                  {item.label}
-                  <span>{item.count}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
           {error ? (
             <div className="alert error" role="alert">
               {error}
             </div>
           ) : null}
 
-          {chats === null && loading ? (
-            <div className="card skeleton-card">正在从 Telegram 读取会话列表…（首次可能需要几秒）</div>
-          ) : null}
-
-          {chats !== null ? (
-            <>
-              <div className="list-summary">
-                共 {chats.length} 个会话
-                {query || filter !== "all" ? ` · 当前筛选出 ${visible.length} 个` : ""}
-                {loadedAt ? ` · 更新于 ${new Date(loadedAt).toLocaleTimeString()}` : ""}
-              </div>
-              {visible.length === 0 ? (
-                <div className="card empty-card">
-                  <p>{chats.length === 0 ? "账号下没有可访问的会话。" : "没有符合条件的会话。"}</p>
+          <div className="chats-layout">
+            <aside className="card dialog-pane">
+              <div className="pane-head">
+                <div className="search-box compact">
+                  <IconSearch size={16} />
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="搜索会话、@username 或 ID"
+                    spellCheck={false}
+                  />
+                  {query ? (
+                    <button type="button" className="clear-btn" onClick={() => setQuery("")} aria-label="清空搜索">
+                      ×
+                    </button>
+                  ) : null}
                 </div>
+                <div className="chip-row">
+                  {filters.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`filter-chip${filter === item.id ? " active" : ""}`}
+                      onClick={() => setFilter(item.id)}
+                    >
+                      {item.label}
+                      <span>{item.count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {dialogs === null && loading ? (
+                <div className="pane-empty">正在读取会话列表…</div>
+              ) : visibleDialogs.length === 0 ? (
+                <div className="pane-empty">{dialogs && dialogs.length > 0 ? "没有符合条件的会话。" : "没有可访问的会话。"}</div>
               ) : (
-                <ul className="chat-list">
-                  {visible.map((chat) => {
-                    const name = chat.visible_name || chat.username || `会话 ${chat.id}`;
-                    const topics = chat.topics?.length ?? 0;
+                <ul className="dialog-list">
+                  {visibleDialogs.map((d) => {
+                    const active = selected?.peer.id === d.peer.id && selected?.peer.kind === d.peer.kind;
+                    const type = dialogTypeId(d);
                     return (
-                      <li key={`${chat.id}-${chat.target}`} className="chat-row">
-                        <div className={`avatar type-${chat.type}`}>{initials(name)}</div>
-                        <div className="chat-main">
-                          <div className="chat-title">
-                            <strong>{name}</strong>
-                            <span className={`type-badge t-${chat.type}`}>{chatTypeLabel(chat.type)}</span>
-                            {topics > 0 ? <span className="tag">话题 {topics}</span> : null}
-                          </div>
-                          <div className="chat-sub">
-                            {chat.username ? <span>@{chat.username.replace(/^@/, "")}</span> : null}
-                            <span>ID {chat.id}</span>
-                            <span>target {chat.target}</span>
-                            {chat.topics_error ? <span className="warn-text">话题不可读</span> : null}
-                          </div>
-                        </div>
+                      <li key={`${d.peer.kind}-${d.peer.id}`}>
+                        <button
+                          type="button"
+                          className={`dialog-item${active ? " active" : ""}`}
+                          onClick={() => selectDialog(d)}
+                        >
+                          <span className={`avatar sm type-${type}`}>{initials(d.title || d.username || "?")}</span>
+                          <span className="dialog-main">
+                            <span className="dialog-title">
+                              <strong>{d.title || d.username || `会话 ${d.peer.id}`}</strong>
+                              <span className={`type-badge t-${type === "channel" ? "channel" : type === "user" ? "private" : type === "forum" ? "group" : "group"}`}>
+                                {dialogKindLabel(d)}
+                              </span>
+                            </span>
+                            <span className="dialog-sub">
+                              {d.username ? `@${d.username.replace(/^@/, "")}` : `ID ${d.peer.id}`}
+                              {d.noforwards ? " · 禁止转发" : ""}
+                            </span>
+                          </span>
+                        </button>
                       </li>
                     );
                   })}
                 </ul>
               )}
-            </>
-          ) : null}
+            </aside>
+
+            <section className="card media-pane">
+              {!selected ? (
+                <div className="pane-empty tall">
+                  <p>从左侧选择一个会话，查看其中的媒体。</p>
+                  <p className="field-help">每次读取最近 50 条消息，可按需继续加载更早的消息。</p>
+                </div>
+              ) : (
+                <>
+                  <header className="media-head">
+                    <div>
+                      <h3>
+                        {selected.title || selected.username || `会话 ${selected.peer.id}`}
+                        <span className="tag">{dialogKindLabel(selected)}</span>
+                      </h3>
+                      <p className="field-help">
+                        已检查 {scanned} 条消息，找到 {media.length} 个媒体
+                        {hasMore ? "" : " · 已到最早"}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn ghost small"
+                      onClick={() => void loadMedia(selected, 0, false)}
+                      disabled={mediaLoading || mediaMore}
+                    >
+                      <IconRefresh size={15} />
+                      刷新媒体
+                    </button>
+                  </header>
+
+                  {mediaError ? (
+                    <div className="alert error" role="alert">
+                      {mediaError}
+                    </div>
+                  ) : null}
+
+                  {mediaLoading ? (
+                    <div className="pane-empty">正在读取消息记录…</div>
+                  ) : media.length === 0 ? (
+                    <div className="pane-empty">
+                      <p>最近 {scanned} 条消息里没有媒体附件。</p>
+                      {hasMore ? (
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => void loadMedia(selected, nextBefore ?? 0, true)}
+                        >
+                          加载更早的消息
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="media-grid">
+                        {media.map((item) => (
+                          <article key={`${item.messageId}-${item.fileName}`} className={`media-card k-${item.kind}`}>
+                            <div className="media-tile">
+                              <MediaKindIcon kind={item.kind} size={26} />
+                              <span className="media-kind">{mediaKindLabel(item.kind)}</span>
+                            </div>
+                            <div className="media-body">
+                              <strong title={item.fileName}>{item.fileName}</strong>
+                              <div className="media-meta">
+                                <span>{formatBytes(item.size)}</span>
+                                <span>#{item.messageId}</span>
+                                <span>{formatUnixDate(item.date)}</span>
+                              </div>
+                              {item.mimeType ? <div className="media-mime">{item.mimeType}</div> : null}
+                              {item.caption ? <div className="media-caption">{item.caption}</div> : null}
+                              <button
+                                type="button"
+                                className="btn primary small"
+                                onClick={() => void downloadMedia(item)}
+                                disabled={downloadBusy !== null}
+                              >
+                                <IconTransfers size={14} />
+                                {downloadBusy === item.messageId ? "请求中…" : "下载到默认目录"}
+                              </button>
+                            </div>
+                          </article>
+                        ))}
+                      </div>
+                      {hasMore ? (
+                        <div className="media-more">
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => void loadMedia(selected, nextBefore ?? 0, true)}
+                            disabled={mediaMore}
+                          >
+                            {mediaMore ? "加载中…" : "加载更早的消息"}
+                          </button>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+                </>
+              )}
+            </section>
+          </div>
         </>
       )}
     </div>

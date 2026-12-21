@@ -30,7 +30,7 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 | M0 | 工具链、仓库骨架、空窗口可启动 | 已完成（tag `gui-m0`） |
 | M1 | 引擎内嵌、登录向导、账号与会话列表 | 已完成（tag `gui-m1`） |
 | M2 | 下载闭环：新建下载 → 队列 → 实时进度 → 暂停/取消/续传 → 吞吐曲线；网络代理设置 | 已完成（tag `gui-m2`） |
-| M3 | 聊天浏览、媒体网格、上传/转发、本地推流 | 待开始 |
+| M3 | 聊天媒体浏览与下载、上传、转发/克隆、本地推流播放 | 已完成（tag `gui-m3`） |
 | M4 | NSIS 安装包、图标、首次启动引导 | 待开始 |
 
 ## M1 接口（src-tauri）
@@ -83,6 +83,19 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 - 前端「传输」页：四格统计（活动/当前速度/本轮峰值/历史数）、吞吐曲线（250ms 采样、60 秒窗口、`svg` 渐变面积图）、队列行（进度条、状态/类型药丸、worker、错误、暂停/恢复/取消）、历史表。页面常驻挂载，切页不丢采样与监听。
 - 前端「设置」页：代理模式三选一 + 地址输入 + 保存并重连（展示当前生效代理与校验错误）；运行信息只读网格。
 
+## M3：聊天媒体、上传、转发与本地推流
+
+| 命令 | 说明 |
+|---|---|
+| `list_dialogs` | `EngineHandle::list_dialogs` → 带 `peer`（id/kind/access_hash）与频道/群/论坛标记的会话列表 |
+| `list_media(peer, before)` | `get_history` 读 50 条一页，仅返回媒体消息并缓存 `MessageSummary`（供下载重建 `MediaDescriptor`）；返回 `scanned/nextBefore/hasMore` |
+| `download_chat_media(peer, message_id, dir?)` | 从缓存取消息 → `MediaDescriptor::try_from` → 后台 `KernelDownloadRequest` + `run_download`；文件名清洗；失败走 `transfer://notice` |
+| `start_upload(req)` / `get_upload_job` | 后台 `submit_upload`（路径/目录、chat/topic/caption、photo/group/remove/restart、扩展名过滤）；完成写作业表并广播 `upload://finished` |
+| `start_forward(req)` / `get_forward_job` | 后台 `submit_forward`（direct/clone、edit、silent/single/desc/drop_author/drop_captions、dry_run 预览）；完成广播 `forward://finished` |
+| `start_serve(req)` / `stop_serve` / `get_serve_info` | `prepare_serve_session` + `tdl-serve::start_serve_session`（仅 127.0.0.1，Bearer Token，动态端口）；返回地址/令牌/白名单媒体 URL；切换账号、退出登录、改代理时自动停止 |
+
+前端：「会话与媒体」页改为左右分栏（会话搜索/类型筛选 + 媒体卡片网格，含图片/视频/音频/文件图标、大小、消息 ID、时间、MIME、说明，一键下载到默认目录、加载更早消息）；新增「发送」页（上传文件 / 转发消息两 Tab，含结果与预览表格）；「下载」页顶部新增「本地推流播放」面板（地址/令牌/媒体 URL/`mpv --http-header-fields` 命令一键复制，运行状态与停止）。
+
 ## 测试
 
 ```bash
@@ -90,6 +103,7 @@ cd apps/desktop/src-tauri
 cargo test --test m1_flow           # 离线 E2E：验证码登录→账号列表→会话→登出
 cargo test --test m2_download_flow  # 离线 E2E：预览（过滤归一化/排除/互斥）→ 启动下载落盘校验 → skip_same 二次运行
 cargo test --test m2_queue_proxy    # 离线 E2E：完成后历史入库/队列清空、任务 ID 校验、代理校验/持久化/重建引擎/恢复解析
+cargo test --test m3_flow           # 离线 E2E：会话/媒体分页→聊天下载字节校验→上传→转发 dry-run+实发→推流起停
 ```
 
 测试通过 `TDLN_DATA_DIR`、`TDLN_MTPROTO_ENDPOINT`、`TDLN_TEST_DC_PUBKEY` 指向仓库自带的 `MockTelegramCluster`，不访问真实网络。

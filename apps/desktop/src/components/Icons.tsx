@@ -83,6 +83,50 @@ export const IconLogout = (p: IconProps) => (
   </svg>
 );
 
+export const IconSend = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M20.5 3.5 3.8 10.2c-.9.35-.85 1.6.05 1.9l5.7 1.9 1.9 5.7c.3.9 1.55.95 1.9.05z" />
+    <path d="M20.5 3.5 9.55 14" />
+  </svg>
+);
+
+export const IconImage = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+    <circle cx="8.6" cy="10" r="1.4" />
+    <path d="m4 17 4.6-4.2 3.3 3 2.6-2.3L20 17.2" />
+  </svg>
+);
+
+export const IconVideo = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="3.5" y="6" width="12.5" height="12" rx="2.5" />
+    <path d="m16 10.6 4.5-2.6v8l-4.5-2.6" />
+  </svg>
+);
+
+export const IconAudio = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M9 18V6l10-2v12" />
+    <circle cx="6.5" cy="18" r="2.5" />
+    <circle cx="16.5" cy="16" r="2.5" />
+  </svg>
+);
+
+export const IconFile = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M6.5 3.5h7l4.5 4.5v12a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 20V5a1.5 1.5 0 0 1 1.5-1.5z" />
+    <path d="M13.5 3.5V8H18" />
+  </svg>
+);
+
+export const IconCopy = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="9" y="9" width="11" height="11" rx="2" />
+    <path d="M5 15V6a2 2 0 0 1 2-2h8" />
+  </svg>
+);
+
 export const IconSearch = (p: IconProps) => (
   <svg {...base(p)}>
     <circle cx="11" cy="11" r="6.5" />

@@ -5,17 +5,19 @@ import ChatsPage from "./pages/ChatsPage";
 import DownloadPage from "./pages/DownloadPage";
 import TransfersPage from "./pages/TransfersPage";
 import SettingsPage from "./pages/SettingsPage";
+import SendPage from "./pages/SendPage";
 import {
   IconAccounts,
   IconChats,
   IconQueue,
+  IconSend,
   IconSettings,
   IconTransfers,
 } from "./components/Icons";
 import { api, errorText, type BootstrapInfo } from "./lib/api";
 import { accountName, initials } from "./lib/format";
 
-type PageId = "accounts" | "chats" | "downloads" | "transfers" | "settings";
+type PageId = "accounts" | "chats" | "downloads" | "transfers" | "send" | "settings";
 
 interface Toast {
   id: number;
@@ -36,6 +38,7 @@ const NAV: {
   { id: "chats", label: "会话", icon: IconChats, enabled: true, title: "会话", desc: "浏览可访问的私聊、群组与频道" },
   { id: "downloads", label: "下载", icon: IconTransfers, enabled: true, title: "新建下载", desc: "从链接或导出文件解析媒体并下载，支持过滤、预览与断点续传" },
   { id: "transfers", label: "传输", icon: IconQueue, enabled: true, title: "传输队列", desc: "运行中任务、暂停 / 恢复 / 取消、吞吐曲线与历史记录" },
+  { id: "send", label: "发送", icon: IconSend, enabled: true, title: "发送", desc: "上传本地文件，或转发 / 克隆已有消息到目标会话" },
   { id: "settings", label: "设置", icon: IconSettings, enabled: true, title: "设置", desc: "网络代理与运行信息" },
 ];
 
@@ -136,7 +139,7 @@ export default function App() {
               title={boot?.signed_in ? "已登录" : "未登录"}
             />
           </div>
-          <span className="version">v{boot?.version ?? "0.1.0"} · M2</span>
+          <span className="version">v{boot?.version ?? "0.1.0"} · M3</span>
         </div>
       </aside>
 
@@ -168,13 +171,16 @@ export default function App() {
             />
           </div>
           <div hidden={page !== "chats"}>
-            <ChatsPage boot={boot} onGoAccounts={() => setPage("accounts")} />
+            <ChatsPage boot={boot} onGoAccounts={() => setPage("accounts")} onToast={pushToast} />
           </div>
           <div hidden={page !== "downloads"}>
             <DownloadPage boot={boot} onGoAccounts={() => setPage("accounts")} onToast={pushToast} />
           </div>
           <div hidden={page !== "transfers"}>
             <TransfersPage boot={boot} onGoAccounts={() => setPage("accounts")} onToast={pushToast} />
+          </div>
+          <div hidden={page !== "send"}>
+            <SendPage boot={boot} onGoAccounts={() => setPage("accounts")} onToast={pushToast} />
           </div>
           <div hidden={page !== "settings"}>
             <SettingsPage boot={boot} onToast={pushToast} />

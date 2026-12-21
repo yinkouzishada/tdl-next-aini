@@ -4528,6 +4528,7 @@ dependencies = [
  "tdl-core",
  "tdl-engine",
  "tdl-protocol",
+ "tdl-serve",
  "tdl-storage",
  "tdl-testkit",
  "tempfile",
@@ -4595,6 +4596,26 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "tdl-serve"
+version = "0.2.4"
+dependencies = [
+ "bytes",
+ "hashlink",
+ "http",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "sha2",
+ "tdl-core",
+ "tdl-engine",
+ "tdl-protocol",
+ "tdl-storage",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
