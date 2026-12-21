@@ -1,15 +1,18 @@
 //! Desktop runtime state: owns the embedded headless `tdl-engine` and exposes
 //! login, account and chat operations as serializable DTOs.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
 use tdl_core::{AppConfig, AppProfile, Namespace};
 use tdl_engine::{
-    AccountSummary, CancelToken, ChatDialogRecord, EngineConfig, EngineHandle, LoginStepOutcome,
-    OpenNamespaceOptions, QrStepOutcome, TdataImportOptions, TdataInspection, TwoFactorChallenge,
-    inspect_tdata,
+    AccountSummary, CancelToken, ChatDialogRecord, DownloadOptions, EngineConfig, EngineError,
+    EngineHandle, LoginStepOutcome, OpenNamespaceOptions, QrStepOutcome, TdataImportOptions,
+    TdataInspection, TwoFactorChallenge, inspect_tdata,
 };
 use tdl_protocol::{CodeToken, GrammersBackend};
 use tdl_storage::{SecretStoreUse, StorageHandle, StorageOptions};
@@ -118,6 +121,127 @@ pub struct ChatsPayload {
     pub chats: Vec<ChatDialogRecord>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadDefaultsDto {
+    pub namespace: String,
+    pub signed_in: bool,
+    pub default_dir: String,
+    pub template: String,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRequest {
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub include_exts: Vec<String>,
+    #[serde(default)]
+    pub exclude_exts: Vec<String>,
+    #[serde(default)]
+    pub mime_filters: Vec<String>,
+    #[serde(default)]
+    pub min_size: Option<u64>,
+    #[serde(default)]
+    pub max_size: Option<u64>,
+    #[serde(default)]
+    pub rewrite_ext: bool,
+    #[serde(default)]
+    pub skip_same: bool,
+    #[serde(default)]
+    pub desc: bool,
+    #[serde(default)]
+    pub takeout: bool,
+    #[serde(default)]
+    pub group: bool,
+    #[serde(default)]
+    pub restart: bool,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewItemDto {
+    pub peer_id: i64,
+    pub message_id: i32,
+    pub destination: String,
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedDownloadDto {
+    pub source: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadPreviewDto {
+    pub items: Vec<PreviewItemDto>,
+    pub skipped_existing: usize,
+    pub skipped_filtered: usize,
+    pub skipped_deleted: usize,
+    pub failed: Vec<FailedDownloadDto>,
+    pub takeout_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedDownloadDto {
+    pub task_id: String,
+    pub destination: String,
+    pub total_bytes: u64,
+    pub resumed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFinishedPayload {
+    pub job_id: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub completed: Vec<CompletedDownloadDto>,
+    pub skipped_existing: usize,
+    pub skipped_filtered: usize,
+    pub skipped_deleted: usize,
+    pub failed: Vec<FailedDownloadDto>,
+    pub takeout_warning: Option<String>,
+}
+
+impl DownloadFinishedPayload {
+    fn error(job_id: &str, message: String) -> Self {
+        Self {
+            job_id: job_id.to_string(),
+            ok: false,
+            error: Some(message),
+            completed: Vec::new(),
+            skipped_existing: 0,
+            skipped_filtered: 0,
+            skipped_deleted: 0,
+            failed: Vec::new(),
+            takeout_warning: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartDownloadDto {
+    pub job_id: String,
+}
+
+struct JobRecord {
+    cancel: CancelToken,
+    outcome: Option<DownloadFinishedPayload>,
+}
+
 #[derive(Default)]
 struct PendingAuth {
     code_token: Option<CodeToken>,
@@ -139,6 +263,10 @@ pub struct DesktopState {
     inner: Mutex<Option<Inner>>,
     init_error: Option<String>,
     version: String,
+    app: OnceLock<AppHandle>,
+    bridge: StdMutex<Option<CancelToken>>,
+    jobs: Arc<StdMutex<HashMap<String, JobRecord>>>,
+    job_seq: AtomicU64,
 }
 
 fn map_err(context: &str, err: impl std::fmt::Display) -> String {
@@ -156,6 +284,10 @@ impl DesktopState {
                 inner: Mutex::new(None),
                 init_error: Some(err),
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                app: OnceLock::new(),
+                bridge: StdMutex::new(None),
+                jobs: Arc::new(StdMutex::new(HashMap::new())),
+                job_seq: AtomicU64::new(0),
             },
         }
     }
@@ -218,7 +350,52 @@ impl DesktopState {
             })),
             init_error: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            app: OnceLock::new(),
+            bridge: StdMutex::new(None),
+            jobs: Arc::new(StdMutex::new(HashMap::new())),
+            job_seq: AtomicU64::new(0),
         })
+    }
+
+    /// Binds the Tauri handle so engine events can be forwarded to the webview.
+    pub async fn attach_app(&self, app: AppHandle) {
+        let _ = self.app.set(app);
+        let guard = self.inner.lock().await;
+        if let Some(inner) = guard.as_ref() {
+            self.restart_bridge(&inner.engine);
+        }
+    }
+
+    fn restart_bridge(&self, engine: &Arc<EngineHandle>) {
+        let Some(app) = self.app.get().cloned() else {
+            return;
+        };
+        let mut slot = self.bridge.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = slot.take() {
+            previous.cancel();
+        }
+        let token = CancelToken::new();
+        *slot = Some(token.clone());
+        let engine = Arc::clone(engine);
+        tauri::async_runtime::spawn(async move {
+            let mut rx = engine.subscribe();
+            loop {
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    event = rx.recv() => match event {
+                        Ok(event) => {
+                            if let Ok(payload) = serde_json::to_value(&event) {
+                                let _ = app.emit("engine://event", payload);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = app.emit("engine://resync", ());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
     }
 
     fn ensure_ready(&self) -> Result<(), String> {
@@ -277,6 +454,7 @@ impl DesktopState {
         let old_backend = std::mem::replace(&mut inner.backend, backend);
         inner.namespace = target.clone();
         inner.pending = PendingAuth::default();
+        self.restart_bridge(&inner.engine);
         old_backend.shutdown().await;
         if let Ok(handle) = Arc::try_unwrap(old_engine) {
             let _ = handle.shutdown().await;
@@ -500,4 +678,256 @@ impl DesktopState {
             chats,
         })
     }
+
+    pub async fn download_defaults(&self) -> Result<DownloadDefaultsDto, String> {
+        self.ensure_ready()?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        let (accounts, _) = match inner.engine.list_accounts_with_warnings().await {
+            Ok(pair) => pair,
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        let signed_in = accounts.iter().any(|a| a.namespace == inner.namespace);
+        Ok(DownloadDefaultsDto {
+            namespace: inner.namespace.to_string(),
+            signed_in,
+            default_dir: default_download_dir().display().to_string(),
+            template: inner.engine.config().app.dl_template.clone(),
+            data_dir: self.data_dir.display().to_string(),
+        })
+    }
+
+    /// Resolves sources into the planned download list without touching files or tasks.
+    pub async fn preview_download(&self, req: DownloadRequest) -> Result<DownloadPreviewDto, String> {
+        self.ensure_ready()?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        let opts = build_download_options(&inner.namespace, req)?;
+        let cancel = inner.engine.cancel_token();
+        let (items, summary) = inner
+            .engine
+            .preview_download(opts, cancel)
+            .await
+            .map_err(|e| map_err("预览下载失败（需已登录且能访问 Telegram）", e))?;
+        Ok(DownloadPreviewDto {
+            items: items
+                .into_iter()
+                .map(|item| PreviewItemDto {
+                    peer_id: item.peer_id,
+                    message_id: item.message_id,
+                    destination: item.destination.display().to_string(),
+                    total_bytes: item.total_bytes,
+                })
+                .collect(),
+            skipped_existing: summary.skipped_existing,
+            skipped_filtered: summary.skipped_filtered,
+            skipped_deleted: summary.skipped_deleted,
+            failed: summary
+                .failed
+                .into_iter()
+                .map(|(source, error)| FailedDownloadDto { source, error })
+                .collect(),
+            takeout_warning: summary.takeout_warning.map(str::to_string),
+        })
+    }
+
+    /// Starts a download batch in the background and returns its job id immediately.
+    /// Progress arrives through `engine://event`; completion through `download://finished`.
+    pub async fn start_download(&self, req: DownloadRequest) -> Result<StartDownloadDto, String> {
+        self.ensure_ready()?;
+        let (engine, opts) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            let opts = build_download_options(&inner.namespace, req)?;
+            (Arc::clone(&inner.engine), opts)
+        };
+        let job_seq = self.job_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let job_id = format!("dl-{job_seq}");
+        let cancel = CancelToken::new();
+        {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            jobs.retain(|_, record| record.outcome.is_none() || record.cancel.is_cancelled());
+            // Keep the latest few finished records so the UI can still query them; prune older ones.
+            if jobs.len() > 32 {
+                let finished: Vec<String> = jobs
+                    .iter()
+                    .filter(|(_, r)| r.outcome.is_some())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in finished.into_iter().take(jobs.len() - 32) {
+                    jobs.remove(&id);
+                }
+            }
+            jobs.insert(
+                job_id.clone(),
+                JobRecord {
+                    cancel: cancel.clone(),
+                    outcome: None,
+                },
+            );
+        }
+        let jobs = Arc::clone(&self.jobs);
+        let app = self.app.get().cloned();
+        let task_job_id = job_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let payload = match engine.submit_download(opts, cancel).await {
+                Ok(summary) => {
+                    let takeout_warning = summary.takeout_warning.map(str::to_string);
+                    DownloadFinishedPayload {
+                        job_id: task_job_id.clone(),
+                        ok: true,
+                        error: None,
+                        completed: summary
+                            .completed
+                            .into_iter()
+                            .map(|item| CompletedDownloadDto {
+                                task_id: item.task_id.as_uuid().to_string(),
+                                destination: item.destination.display().to_string(),
+                                total_bytes: item.total_bytes,
+                                resumed_bytes: item.resumed_bytes,
+                            })
+                            .collect(),
+                        skipped_existing: summary.skipped_existing,
+                        skipped_filtered: summary.skipped_filtered,
+                        skipped_deleted: summary.skipped_deleted,
+                        failed: summary
+                            .failed
+                            .into_iter()
+                            .map(|(source, error)| FailedDownloadDto { source, error })
+                            .collect(),
+                        takeout_warning,
+                    }
+                }
+                Err(EngineError::Canceled) => {
+                    DownloadFinishedPayload::error(&task_job_id, "已取消下载".to_string())
+                }
+                Err(err) => DownloadFinishedPayload::error(
+                    &task_job_id,
+                    format!("下载失败：{err}"),
+                ),
+            };
+            {
+                let mut guard = jobs.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(record) = guard.get_mut(&task_job_id) {
+                    record.outcome = Some(payload.clone());
+                }
+            }
+            if let Some(app) = app {
+                let _ = app.emit("download://finished", &payload);
+            }
+        });
+        Ok(StartDownloadDto { job_id })
+    }
+
+    pub async fn get_download_job(&self, job_id: String) -> Option<DownloadFinishedPayload> {
+        let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.get(&job_id).and_then(|record| record.outcome.clone())
+    }
+
+    pub fn cancel_download(&self, job_id: &str) -> Result<(), String> {
+        let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        match jobs.get(job_id) {
+            Some(record) => {
+                record.cancel.cancel();
+                Ok(())
+            }
+            None => Err("下载任务不存在或已结束".to_string()),
+        }
+    }
+}
+
+/// Default folder proposed by the GUI: `TDLN_DOWNLOAD_DIR` if set, otherwise
+/// `Downloads\TDL Next` under the user profile.
+fn default_download_dir() -> PathBuf {
+    if let Ok(value) = std::env::var("TDLN_DOWNLOAD_DIR") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    match home {
+        Some(home) => {
+            let downloads = home.join("Downloads");
+            let base = if downloads.is_dir() { downloads } else { home };
+            base.join("TDL Next")
+        }
+        None => PathBuf::from("downloads"),
+    }
+}
+
+fn normalize_exts(input: &[String]) -> Vec<String> {
+    input
+        .iter()
+        .flat_map(|raw| raw.split(|c: char| c == ',' || c.is_whitespace()))
+        .map(|token| {
+            token
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn normalize_mimes(input: &[String]) -> Vec<String> {
+    input
+        .iter()
+        .flat_map(|raw| raw.split(|c: char| c == ',' || c.is_whitespace()))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn build_download_options(namespace: &Namespace, req: DownloadRequest) -> Result<DownloadOptions, String> {
+    let sources: Vec<String> = req
+        .sources
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sources.is_empty() {
+        return Err("请至少填写一个 Telegram 消息链接或导出 JSON 文件路径".to_string());
+    }
+    let dir = req
+        .dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_download_dir);
+    let template = req.template.unwrap_or_default();
+    let min_size = req.min_size.filter(|v| *v > 0);
+    let max_size = req.max_size.filter(|v| *v > 0);
+    if let (Some(min), Some(max)) = (min_size, max_size)
+        && min > max
+    {
+        return Err("最小大小不能大于最大大小".to_string());
+    }
+    let include_exts = normalize_exts(&req.include_exts);
+    let exclude_exts = normalize_exts(&req.exclude_exts);
+    if !include_exts.is_empty() && !exclude_exts.is_empty() {
+        return Err("“只下载这些扩展名”和“排除这些扩展名”不能同时使用".to_string());
+    }
+    Ok(DownloadOptions {
+        namespace: namespace.clone(),
+        dir,
+        template,
+        sources,
+        include_exts,
+        exclude_exts,
+        mime_filters: normalize_mimes(&req.mime_filters),
+        min_size,
+        max_size,
+        rewrite_ext: req.rewrite_ext,
+        skip_same: req.skip_same,
+        desc: req.desc,
+        takeout: req.takeout,
+        group: req.group,
+        continue_resume: !req.restart,
+        restart: req.restart,
+        overwrite: req.overwrite,
+    })
 }

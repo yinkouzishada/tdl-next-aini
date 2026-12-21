@@ -3,7 +3,8 @@
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
-    AuthStep, BootstrapInfo, ChatsPayload, DesktopState, PreparedDto, TdataInspectDto,
+    AuthStep, BootstrapInfo, ChatsPayload, DesktopState, DownloadDefaultsDto, DownloadFinishedPayload,
+    DownloadPreviewDto, DownloadRequest, PreparedDto, StartDownloadDto, TdataInspectDto,
 };
 
 fn emit_session_changed(app: &AppHandle) {
@@ -128,6 +129,40 @@ pub async fn list_chats(state: State<'_, DesktopState>) -> Result<ChatsPayload, 
     state.list_chats().await
 }
 
+#[tauri::command]
+pub async fn get_download_defaults(state: State<'_, DesktopState>) -> Result<DownloadDefaultsDto, String> {
+    state.download_defaults().await
+}
+
+#[tauri::command]
+pub async fn preview_download(
+    state: State<'_, DesktopState>,
+    req: DownloadRequest,
+) -> Result<DownloadPreviewDto, String> {
+    state.preview_download(req).await
+}
+
+#[tauri::command]
+pub async fn start_download(
+    state: State<'_, DesktopState>,
+    req: DownloadRequest,
+) -> Result<StartDownloadDto, String> {
+    state.start_download(req).await
+}
+
+#[tauri::command]
+pub async fn cancel_download(state: State<'_, DesktopState>, job_id: String) -> Result<(), String> {
+    state.cancel_download(&job_id)
+}
+
+#[tauri::command]
+pub async fn get_download_job(
+    state: State<'_, DesktopState>,
+    job_id: String,
+) -> Result<Option<DownloadFinishedPayload>, String> {
+    Ok(state.get_download_job(job_id).await)
+}
+
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         get_bootstrap,
@@ -142,5 +177,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         inspect_desktop,
         import_desktop,
         list_chats,
+        get_download_defaults,
+        preview_download,
+        start_download,
+        cancel_download,
+        get_download_job,
     ]
 }
