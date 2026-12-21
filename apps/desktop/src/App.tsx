@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+
 const milestones = [
   { id: "M0", title: "桌面骨架", detail: "Tauri 2 窗口 + 前端脚手架", state: "done" },
   { id: "M1", title: "登录与账号", detail: "内嵌引擎、扫码/验证码登录、会话列表", state: "next" },
@@ -8,11 +10,15 @@ const milestones = [
 
 const stateLabel: Record<string, string> = {
   done: "已完成",
-  next: "进行中",
+  next: "下一步",
   todo: "待开始",
 };
 
 export default function App() {
+  useEffect(() => {
+    document.title = "TDL Next · 就绪";
+  }, []);
+
   return (
     <div className="shell">
       <header className="topbar">

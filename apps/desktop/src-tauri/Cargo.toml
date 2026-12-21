@@ -6,6 +6,10 @@ rust-version = "1.96"
 license = "AGPL-3.0-only"
 publish = false
 
+[lib]
+name = "tdl_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
