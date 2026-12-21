@@ -2,16 +2,27 @@
 
 基于方案 A：**Tauri 2 + 进程内嵌 `tdl-engine`**。上游 `tdl-next` v0.2.4 作为代码基底，桌面端作为第四个前端接入无头引擎。
 
+当前版本 **v1.0.0**（里程碑 M0–M4 全部完成）。
+
 ## 目录
 
 ```text
 apps/desktop/
-├─ src-tauri/          Rust 后端（独立 Cargo 包，根 workspace 中 exclude）
-│  ├─ src/lib.rs       Tauri Builder 与命令注册（M1 起接入引擎）
-│  └─ tauri.conf.json  窗口、构建与打包配置
-└─ src/                Vite + React 19 + TypeScript 前端
-   ├─ App.tsx
-   └─ styles.css       设计令牌（亮/暗两套 CSS 变量）
+├─ src-tauri/               Rust 后端（独立 Cargo 包，根 workspace 中 exclude）
+│  ├─ src/
+│  │  ├─ lib.rs             Tauri Builder、命令注册、插件初始化
+│  │  ├─ state.rs           内嵌引擎、事件桥、登录/传输/代理等业务状态
+│  │  └─ commands.rs        #[tauri::command] 门面
+│  ├─ tests/                mock 集群离线 E2E（m1_flow / m2_download_flow / m2_queue_proxy / m3_flow）
+│  ├─ icons/                32–512 PNG + 多尺寸 ICO
+│  └─ tauri.conf.json       窗口、构建与 NSIS 打包配置
+├─ src/                     Vite + React 19 + TypeScript 前端
+│  ├─ App.tsx               侧栏壳与页面切换（页面常驻挂载）
+│  ├─ components/           Onboarding / LoginWizard / ServePanel / Modal / Icons
+│  ├─ pages/                Accounts / Chats / Download / Transfers / Send / Settings
+│  ├─ lib/                  api.ts（invoke 封装与 DTO）/ format.ts
+│  └─ styles.css            设计令牌（亮/暗两套 CSS 变量）与组件样式
+└─ scripts/gen_icons.py     图标生成脚本（纯标准库）
 ```
 
 ## 开发
@@ -19,9 +30,65 @@ apps/desktop/
 ```bash
 cd apps/desktop
 npm install
-npm run tauri dev     # 启动 Vite + Tauri 窗口
-npm run tauri build   # 打包 NSIS 安装包（M4）
+npm run tauri dev     # 启动 Vite + Tauri 窗口（热更新）
+npm run tauri build   # 发布构建并生成 NSIS 安装包
 ```
+
+## 打包与安装（M4）
+
+`tauri.conf.json` 的 `bundle` 配置：
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| 版本 | `1.0.0` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
+| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.0_x64-setup.exe` |
+| 安装模式 | `currentUser` | 默认安装到 `%LOCALAPPDATA%\TDL Next`，**无需管理员权限**，注册表写在 HKCU |
+| 语言 | `SimpChinese`、`English` | 按系统语言自动选择，不弹语言选择框 |
+| 压缩 | `lzma` | 安装包体积最小 |
+| WebView2 | `embedBootstrapper` | 安装包内嵌引导程序，系统已有 WebView2 时跳过；未装时联网自动安装 |
+| 许可 | `LICENSE`（AGPL-3.0-only） | 安装向导显示许可页 |
+| 图标 | `icons/icon.ico`（安装器）/ 多尺寸 PNG | 窗口、任务栏、开始菜单与安装器统一 |
+
+**构建注意事项**
+
+- 首次 `tauri build` 会检查 NSIS 工具缓存 `%LOCALAPPDATA%\tauri\NSIS-3.13`。Tauri CLI 2.13.1 需要 NSIS 3.13（含 `makensis.exe`、`NSIS.exe`）与 `nsis_tauri_utils` 0.6.1 插件；网络受限时 Tauri 会自动尝试从 GitHub 下载，失败时可手动准备：
+  - 解压 `nsis-3.13.zip` 的 `nsis-3.13/` 内容到 `%LOCALAPPDATA%\tauri\NSIS-3.13\`（保证 `NSIS.exe` SHA-1 为 `6D45D4E8CCF18FE1FDAC9164058F356102A2ECF2`）
+  - 解压 `nsis_tauri_utils.zip` 的 `Plugins/` 到同一目录（`Plugins\x86-unicode\nsis_tauri_utils.dll` 等）
+- 需要 Rust ≥ 1.96（MSVC 工具链）、Visual Studio Build Tools 2022（C++ 工作负载）、Node 22+、WebView2 Runtime（Win11 自带）。
+- 未配置代码签名证书，安装包未签名；Windows SmartScreen 可能提示「未知发布者」，选择「更多信息 → 仍要运行」即可。
+
+**安装与卸载**
+
+- 双击安装包按向导完成安装；安装器会结束正在运行的旧实例、创建开始菜单与桌面快捷方式，可选安装完成后立即启动。
+- 覆盖安装新版本会沿用同一 `identifier`（`local.tdlnext.desktop`）进行升级。
+- 卸载在「设置 → 应用 → 已安装的应用」或安装目录的 `uninstall.exe` 中进行；卸载器默认保留用户数据。
+
+**静默安装 / 卸载（脚本化）**
+
+```powershell
+# 静默安装到默认目录（当前用户）
+& "TDL Next_1.0.0_x64-setup.exe" /S
+# 静默卸载
+& "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
+```
+
+**数据位置**
+
+| 路径 | 内容 |
+|---|---|
+| `%USERPROFILE%\.tdl-next\`（可用 `TDLN_DATA_DIR` 覆盖） | `tdln.sqlite`（队列/历史/分页进度）、密钥库、代理配置 `desktop.json` |
+| `%LOCALAPPDATA%\local.tdlnext.desktop\EBWebView\` | WebView2 配置、缓存与界面 localStorage（含新手引导已读标记） |
+| 默认下载目录 | `%USERPROFILE%\Downloads\TDL Next`（可用 `TDLN_DOWNLOAD_DIR` 覆盖） |
+
+## 首次启动引导（M4）
+
+首次打开应用时显示 3 步引导浮层（标记存于 `localStorage["tdl.next.onboarding.v1"]`）：
+
+1. **欢迎** — 四项核心能力总览：断点续传下载、实时传输队列、会话与媒体浏览、上传·转发·推流。
+2. **登录与网络** — 三种登录方式（扫码 / 手机验证码 / 导入 Desktop `tdata`）、多账号命名空间说明，以及网络代理指引（`设置 → 网络代理` 或 `TDLN_PROXY`）。
+3. **开始使用** — 三步上手清单；未登录时提供「去登录 Telegram」直接打开登录向导，已登录时显示「开始使用」，另有「设置代理」入口。
+
+引导可随时用右上角关闭、`Esc` 或「跳过引导」结束；「设置」页底部提供「重新打开引导」。
 
 ## 里程碑
 
@@ -31,7 +98,7 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 | M1 | 引擎内嵌、登录向导、账号与会话列表 | 已完成（tag `gui-m1`） |
 | M2 | 下载闭环：新建下载 → 队列 → 实时进度 → 暂停/取消/续传 → 吞吐曲线；网络代理设置 | 已完成（tag `gui-m2`） |
 | M3 | 聊天媒体浏览与下载、上传、转发/克隆、本地推流播放 | 已完成（tag `gui-m3`） |
-| M4 | NSIS 安装包、图标、首次启动引导 | 待开始 |
+| M4 | 版本 1.0.0、NSIS 安装包配置、首次启动引导、文档与发布说明 | 已完成（tag `gui-m4`） |
 
 ## M1 接口（src-tauri）
 
@@ -81,7 +148,7 @@ npm run tauri build   # 打包 NSIS 安装包（M4）
 
 - 状态/类型字段（`state/kind/finalState`）与引擎事件保持同一套首字母大写命名（如 `Running` / `Download` / `Completed`）。
 - 前端「传输」页：四格统计（活动/当前速度/本轮峰值/历史数）、吞吐曲线（250ms 采样、60 秒窗口、`svg` 渐变面积图）、队列行（进度条、状态/类型药丸、worker、错误、暂停/恢复/取消）、历史表。页面常驻挂载，切页不丢采样与监听。
-- 前端「设置」页：代理模式三选一 + 地址输入 + 保存并重连（展示当前生效代理与校验错误）；运行信息只读网格。
+- 前端「设置」页：代理模式三选一 + 地址输入 + 保存并重连（展示当前生效代理与校验错误）；运行信息只读网格；新手引导入口。
 
 ## M3：聊天媒体、上传、转发与本地推流
 
@@ -107,6 +174,14 @@ cargo test --test m3_flow           # 离线 E2E：会话/媒体分页→聊天�
 ```
 
 测试通过 `TDLN_DATA_DIR`、`TDLN_MTPROTO_ENDPOINT`、`TDLN_TEST_DC_PUBKEY` 指向仓库自带的 `MockTelegramCluster`，不访问真实网络。
+
+## 已知限制与说明
+
+- **恢复续传范围**：界面的暂停/恢复/取消只支持下载任务；上传、转发/克隆的断点续传依赖引擎按原命令重跑（与上游 TUI 一致）。
+- **并发参数**：设置页的 `threads/limit/pool` 当前为只读展示，由引擎默认值或 `TDLN_*` 环境变量决定；网络代理支持界面修改并持久化。
+- **代理优先级**：`desktop.json` 中保存的「手动代理 / 直连」优先于启动环境变量；切回「跟随环境」后读取 `TDLN_PROXY`。
+- **真实账号验证**：离线 E2E 覆盖了登录、会话、下载、队列、上传、转发、推流的数据链路；真实 Telegram 账号的扫码登录与限速（FloodWait / FloodPremiumWait）仍取决于本机网络与账号状态。
+- **许可**：AGPL-3.0-only，与上游一致；对外分发衍生作品须开源。
 
 ## 约束
 
