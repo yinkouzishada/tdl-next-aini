@@ -16,6 +16,15 @@
   <p><sub>真实的 <code>tdln tui</code> 会话，录制时连接的是测试套件自带的离线 Telegram 模拟集群。</sub></p>
 </div>
 
+## 桌面客户端（GUI）
+
+本仓库在 CLI 与 TUI 之外新增 Tauri 2 桌面端（`apps/desktop/`），把同一个无头 `tdl-engine` 嵌进进程内：
+
+- **页面**：账号（扫码 / 验证码 / Telegram Desktop `tdata` 登录、多账号命名空间）· 会话与媒体浏览 · 新建下载（过滤、预览、实时进度）· 传输（队列、暂停/恢复/取消、吞吐曲线、历史）· 发送（上传、转发/克隆）· 设置（网络代理、运行信息、重看新手引导）
+- **首次启动**：三步引导介绍功能、登录方式与代理设置。
+- **打包**：`cd apps/desktop && npm install && npm run tauri build` 生成 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.0_x64-setup.exe`（当前用户 NSIS 安装包，无需管理员权限）。
+- **文档**：[docs/gui/README.md](docs/gui/README.md)。下方 CLI 与 TUI 用法保持不变。
+
 ## 为什么是 tdl-next
 
 [iyear/tdl](https://github.com/iyear/tdl) 让 Telegram 下载可以写进脚本。tdl-next 保留了它的命令形态，用 Rust 重新实现了引擎：每个数据中心都有自己的媒体连接池；进度按分块写入 SQLite，进程被杀掉后能从断点继续；同一个引擎同时驱动可编排的 CLI 和全屏 TUI。它与 Go 版 `tdl` 并存安装，不共用任何路径或环境变量。

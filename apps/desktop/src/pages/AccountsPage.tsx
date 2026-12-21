@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Modal from "../components/Modal";
 import LoginWizard from "../components/LoginWizard";
 import { IconLogout, IconPlus, IconRefresh } from "../components/Icons";
@@ -11,10 +11,23 @@ interface AccountsPageProps {
   onRefresh: () => Promise<void>;
   onBootUpdate: (info: BootstrapInfo) => void;
   onToast: (text: string, kind?: "ok" | "error") => void;
+  /** 递增时自动打开登录向导（用于新手引导的「去登录」）。 */
+  openLoginSignal?: number;
 }
 
-export default function AccountsPage({ boot, loadError, onRefresh, onBootUpdate, onToast }: AccountsPageProps) {
+export default function AccountsPage({
+  boot,
+  loadError,
+  onRefresh,
+  onBootUpdate,
+  onToast,
+  openLoginSignal = 0,
+}: AccountsPageProps) {
   const [wizardOpen, setWizardOpen] = useState(false);
+
+  useEffect(() => {
+    if (openLoginSignal > 0 && boot) setWizardOpen(true);
+  }, [openLoginSignal, boot]);
   const [busyNs, setBusyNs] = useState<string | null>(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [refreshing, setRefreshing] = useState(false);

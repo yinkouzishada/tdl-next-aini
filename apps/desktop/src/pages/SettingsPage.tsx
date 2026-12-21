@@ -5,6 +5,7 @@ import { api, errorText, type BootstrapInfo, type NetworkSettings } from "../lib
 interface SettingsPageProps {
   boot: BootstrapInfo | null;
   onToast: (text: string, kind?: "ok" | "error") => void;
+  onShowOnboarding: () => void;
 }
 
 type ProxyMode = "auto" | "direct" | "manual";
@@ -15,7 +16,7 @@ const MODES: { id: ProxyMode; label: string; desc: string }[] = [
   { id: "manual", label: "手动代理", desc: "填写 socks5:// 或 http:// 地址" },
 ];
 
-export default function SettingsPage({ boot, onToast }: SettingsPageProps) {
+export default function SettingsPage({ boot, onToast, onShowOnboarding }: SettingsPageProps) {
   const [settings, setSettings] = useState<NetworkSettings | null>(null);
   const [mode, setMode] = useState<ProxyMode>("auto");
   const [url, setUrl] = useState("");
@@ -212,6 +213,18 @@ export default function SettingsPage({ boot, onToast }: SettingsPageProps) {
             <p>{loading ? "正在读取运行信息…" : "暂无运行信息。"}</p>
           </div>
         )}
+      </section>
+
+      <section className="card panel">
+        <header className="panel-head">
+          <div>
+            <h3>新手引导</h3>
+            <p className="field-help">重新查看登录方式、下载与队列、上传/转发/推流的功能介绍。</p>
+          </div>
+          <button type="button" className="btn" onClick={onShowOnboarding}>
+            重新打开引导
+          </button>
+        </header>
       </section>
     </div>
   );

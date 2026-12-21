@@ -6,6 +6,7 @@ import DownloadPage from "./pages/DownloadPage";
 import TransfersPage from "./pages/TransfersPage";
 import SettingsPage from "./pages/SettingsPage";
 import SendPage from "./pages/SendPage";
+import Onboarding, { ONBOARDING_KEY } from "./components/Onboarding";
 import {
   IconAccounts,
   IconChats,
@@ -47,11 +48,39 @@ export default function App() {
   const [boot, setBoot] = useState<BootstrapInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [showOnboarding, setShowOnboarding] = useState(() => {
+    try {
+      return window.localStorage.getItem(ONBOARDING_KEY) !== "done";
+    } catch {
+      return true;
+    }
+  });
+  const [loginSignal, setLoginSignal] = useState(0);
   const toastSeq = useRef(0);
 
   useEffect(() => {
     document.title = "TDL Next";
   }, []);
+
+  const finishOnboarding = useCallback(() => {
+    try {
+      window.localStorage.setItem(ONBOARDING_KEY, "done");
+    } catch {
+      /* 本地存储不可用时仅本次会话关闭 */
+    }
+    setShowOnboarding(false);
+  }, []);
+
+  const onboardingGoLogin = useCallback(() => {
+    finishOnboarding();
+    setPage("accounts");
+    setLoginSignal((n) => n + 1);
+  }, [finishOnboarding]);
+
+  const onboardingGoSettings = useCallback(() => {
+    finishOnboarding();
+    setPage("settings");
+  }, [finishOnboarding]);
 
   const pushToast = useCallback((text: string, kind: "ok" | "error" = "ok") => {
     const id = ++toastSeq.current;
@@ -139,7 +168,7 @@ export default function App() {
               title={boot?.signed_in ? "已登录" : "未登录"}
             />
           </div>
-          <span className="version">v{boot?.version ?? "0.1.0"} · M3</span>
+          <span className="version">v{boot?.version ?? "1.0.0"} · 桌面端</span>
         </div>
       </aside>
 
@@ -168,6 +197,7 @@ export default function App() {
               onRefresh={refreshBoot}
               onBootUpdate={applyBoot}
               onToast={pushToast}
+              openLoginSignal={loginSignal}
             />
           </div>
           <div hidden={page !== "chats"}>
@@ -183,10 +213,20 @@ export default function App() {
             <SendPage boot={boot} onGoAccounts={() => setPage("accounts")} onToast={pushToast} />
           </div>
           <div hidden={page !== "settings"}>
-            <SettingsPage boot={boot} onToast={pushToast} />
+            <SettingsPage boot={boot} onToast={pushToast} onShowOnboarding={() => setShowOnboarding(true)} />
           </div>
         </main>
       </div>
+
+      {showOnboarding && boot ? (
+        <Onboarding
+          signedIn={boot.signed_in}
+          namespace={boot.namespace}
+          onFinish={finishOnboarding}
+          onGoLogin={onboardingGoLogin}
+          onGoSettings={onboardingGoSettings}
+        />
+      ) : null}
 
       <div className="toasts" aria-live="polite">
         {toasts.map((t) => (
