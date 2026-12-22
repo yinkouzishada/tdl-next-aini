@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -14,10 +15,11 @@ use tdl_core::{
     TransferState,
 };
 use tdl_engine::{
-    AccountSummary, CancelToken, ChatDialogRecord, DownloadOptions, EngineConfig, EngineError,
-    EngineHandle, ForwardMode, ForwardOptions, KernelDownloadRequest, LoginStepOutcome,
-    OpenNamespaceOptions, QrStepOutcome, TdataImportOptions, TdataInspection, TwoFactorChallenge,
-    UploadOptions, fallback_media_name, fetch_thumbnail_bytes, inspect_tdata,
+    AccountSummary, CancelToken, ChatBackupOptions, ChatBackupProgress, ChatBackupSummary,
+    ChatDialogRecord, DownloadOptions, EngineConfig, EngineError, EngineHandle, ForwardMode,
+    ForwardOptions, KernelDownloadRequest, LoginStepOutcome, OpenNamespaceOptions, QrStepOutcome,
+    TdataImportOptions, TdataInspection, TwoFactorChallenge, UploadOptions, backup_dir_timestamp,
+    fallback_media_name, fetch_thumbnail_bytes, inspect_tdata, run_chat_backup,
 };
 use tdl_protocol::{
     CodeToken, DialogSummary, GrammersBackend, HistoryQuery, MessageSummary, PeerIdKind,
@@ -336,6 +338,79 @@ pub struct TransferSettingsDto {
 pub struct TransferNotice {
     pub task_id: String,
     pub message: String,
+}
+
+// ---------- v1.1.0: chat backup export ----------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRequest {
+    pub peer: PeerRefDto,
+    #[serde(default)]
+    pub chat_title: Option<String>,
+    #[serde(default)]
+    pub chat_username: Option<String>,
+    #[serde(default)]
+    pub chat_type: Option<String>,
+    /// Inclusive Unix-second bounds. The UI converts `datetime-local` values.
+    #[serde(default)]
+    pub start: Option<i64>,
+    #[serde(default)]
+    pub end: Option<i64>,
+    pub export_html: bool,
+    pub export_json: bool,
+    pub download_media: bool,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+}
+
+/// One backup/export job (also persisted in `<data_dir>/backups.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupJobRecord {
+    pub id: String,
+    pub namespace: String,
+    pub peer: PeerRefDto,
+    pub chat_title: String,
+    pub chat_username: Option<String>,
+    pub chat_type: String,
+    pub start: Option<i32>,
+    pub end: Option<i32>,
+    pub export_html: bool,
+    pub export_json: bool,
+    pub download_media: bool,
+    pub output_dir: String,
+    /// running | paused | completed | failed
+    pub state: String,
+    /// scanning | media | rendering | completed
+    pub phase: String,
+    pub messages: usize,
+    pub media_total: usize,
+    pub media_done: usize,
+    pub media_failed: usize,
+    pub media_skipped: usize,
+    pub current: Option<String>,
+    pub error: Option<String>,
+    pub html_entry: Option<String>,
+    pub json_path: Option<String>,
+    pub failed_media: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct BackupRegistry {
+    #[serde(default)]
+    jobs: Vec<BackupJobRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDefaultsDto {
+    pub namespace: String,
+    pub default_dir: String,
+    pub version: String,
+    pub signed_in: bool,
 }
 
 // ---------- M3: chat dialogs & media ----------
@@ -730,6 +805,97 @@ fn save_gui_settings(path: &std::path::Path, settings: &GuiSettings) -> Result<(
     Ok(())
 }
 
+// ---------- v1.1.0 backup registry helpers ----------
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_ms_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn backup_store_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups.json")
+}
+
+fn save_backup_jobs(path: &Path, jobs: &[BackupJobRecord]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| map_err("创建备份记录目录失败", e))?;
+    }
+    let body = serde_json::to_string_pretty(&BackupRegistry {
+        jobs: jobs.to_vec(),
+    })
+    .map_err(|e| map_err("序列化备份记录失败", e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|e| map_err("写入备份记录失败", e))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        if path.exists() && std::fs::remove_file(path).is_ok() {
+            std::fs::rename(&tmp, path).map_err(|e| map_err("保存备份记录失败", e))?;
+        } else {
+            return Err(map_err("保存备份记录失败", err));
+        }
+    }
+    Ok(())
+}
+
+/// Loads persisted backup jobs; any job left `running` by a previous process is
+/// downgraded to `paused` so the user can resume it from the exact saved checkpoint.
+fn load_backup_jobs(data_dir: &Path) -> Vec<BackupJobRecord> {
+    let path = backup_store_path(data_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(_) => return Vec::new(),
+    };
+    let mut jobs = serde_json::from_str::<BackupRegistry>(&raw)
+        .map(|reg| reg.jobs)
+        .unwrap_or_default();
+    let mut changed = false;
+    for job in &mut jobs {
+        if job.state == "running" {
+            job.state = "paused".to_string();
+            job.current = None;
+            job.updated_at_ms = now_ms_secs();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_backup_jobs(&path, &jobs);
+    }
+    jobs
+}
+
+fn parse_backup_time(value: Option<i64>, label: &str) -> Result<Option<i32>, String> {
+    match value {
+        None => Ok(None),
+        Some(v) if (0..=i32::MAX as i64).contains(&v) => Ok(Some(v as i32)),
+        Some(v) => Err(format!("{label}超出可表示范围（Unix 秒：{v}）")),
+    }
+}
+
+fn backup_options_from_record(record: &BackupJobRecord) -> Result<ChatBackupOptions, String> {
+    Ok(ChatBackupOptions {
+        peer: record.peer.clone().into(),
+        chat_title: record.chat_title.clone(),
+        chat_username: record.chat_username.clone(),
+        chat_type: record.chat_type.clone(),
+        start: record.start,
+        end: record.end,
+        output_dir: PathBuf::from(&record.output_dir),
+        export_html: record.export_html,
+        export_json: record.export_json,
+        download_media: record.download_media,
+        max_media_bytes: None,
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    })
+}
+
 fn describe_proxy(proxy: &ProxyConfig) -> String {
     match proxy {
         ProxyConfig::Direct => "直连（不使用代理）".to_string(),
@@ -814,6 +980,8 @@ pub struct DesktopState {
     upload_jobs: Arc<StdMutex<HashMap<String, UploadFinishedPayload>>>,
     forward_jobs: Arc<StdMutex<HashMap<String, ForwardFinishedPayload>>>,
     serve: StdMutex<Option<ServeRuntime>>,
+    backup_jobs: Arc<StdMutex<Vec<BackupJobRecord>>>,
+    backup_active: Arc<StdMutex<HashMap<String, CancelToken>>>,
 }
 
 fn map_err(context: &str, err: impl std::fmt::Display) -> String {
@@ -843,6 +1011,8 @@ impl DesktopState {
                 upload_jobs: Arc::new(StdMutex::new(HashMap::new())),
                 forward_jobs: Arc::new(StdMutex::new(HashMap::new())),
                 serve: StdMutex::new(None),
+                backup_jobs: Arc::new(StdMutex::new(Vec::new())),
+                backup_active: Arc::new(StdMutex::new(HashMap::new())),
             },
         }
     }
@@ -925,6 +1095,7 @@ impl DesktopState {
         if let Err(err) = engine.reconcile_on_startup().await {
             eprintln!("startup reconciliation was incomplete: {err}");
         }
+        let backup_jobs = load_backup_jobs(&data_dir);
 
         Ok(Self {
             data_dir,
@@ -951,6 +1122,8 @@ impl DesktopState {
             upload_jobs: Arc::new(StdMutex::new(HashMap::new())),
             forward_jobs: Arc::new(StdMutex::new(HashMap::new())),
             serve: StdMutex::new(None),
+            backup_jobs: Arc::new(StdMutex::new(backup_jobs)),
+            backup_active: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -1043,6 +1216,7 @@ impl DesktopState {
 
     async fn rebind(&self, inner: &mut Inner, target: &Namespace) -> Result<(), String> {
         self.stop_serve_internal().await;
+        self.pause_running_backups_for_reconnect();
         let (engine, backend) = inner
             .engine
             .reopen_for_namespace(target, &self.base_profile, self.ntp.clone(), &inner.cancel)
@@ -1781,6 +1955,7 @@ impl DesktopState {
         tuning: Option<TuningValues>,
         context: &str,
     ) -> Result<(), String> {
+        self.pause_running_backups_for_reconnect();
         let ns = inner.namespace.clone();
         let mut cfg = inner.engine.config().clone();
         cfg.app.proxy = proxy;
@@ -2301,6 +2476,409 @@ impl DesktopState {
             let _ = runtime.handle.shutdown().await;
         }
     }
+
+    // ---------- v1.1.0: chat backup export ----------
+
+    pub async fn backup_defaults(&self) -> Result<BackupDefaultsDto, String> {
+        self.ensure_ready()?;
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        let boot = self.build_bootstrap(inner).await;
+        Ok(BackupDefaultsDto {
+            namespace: boot.namespace,
+            default_dir: default_export_dir().display().to_string(),
+            version: self.version.clone(),
+            signed_in: boot.signed_in,
+        })
+    }
+
+    pub fn list_backup_jobs(&self) -> Vec<BackupJobRecord> {
+        let mut jobs = self
+            .backup_jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        jobs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        jobs
+    }
+
+    fn persist_backup_jobs(&self) -> Result<(), String> {
+        let jobs = self
+            .backup_jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        save_backup_jobs(&backup_store_path(&self.data_dir), &jobs)
+    }
+
+    /// Pauses any running backups before the engine is rebuilt or switched to another
+    /// namespace, keeping partial output resumable.
+    fn pause_running_backups_for_reconnect(&self) {
+        let tokens: Vec<CancelToken> = self
+            .backup_active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for token in &tokens {
+            token.cancel();
+        }
+        let paused: Vec<BackupJobRecord> = {
+            let mut jobs = self
+                .backup_jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut changed = Vec::new();
+            for job in jobs.iter_mut() {
+                if job.state == "running" {
+                    job.state = "paused".to_string();
+                    job.current = None;
+                    job.updated_at_ms = now_ms_secs();
+                    changed.push(job.clone());
+                }
+            }
+            changed
+        };
+        if !paused.is_empty() {
+            let _ = self.persist_backup_jobs();
+            if let Some(app) = self.app.get() {
+                for job in &paused {
+                    let _ = app.emit("backup://finished", job);
+                }
+            }
+        }
+    }
+
+    pub async fn start_backup_export(&self, req: BackupRequest) -> Result<BackupJobRecord, String> {
+        self.ensure_ready()?;
+        if !req.export_html && !req.export_json {
+            return Err("至少选择一种导出格式（HTML 或 JSON）".to_string());
+        }
+        let start = parse_backup_time(req.start, "开始时间")?;
+        let end = parse_backup_time(req.end, "结束时间")?;
+        if let (Some(s), Some(e)) = (start, end)
+            && s > e
+        {
+            return Err("开始时间不能晚于结束时间".to_string());
+        }
+        let peer: PeerRefData = req.peer.clone().into();
+        let (engine, namespace) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            (Arc::clone(&inner.engine), inner.namespace.clone())
+        };
+        let title = req
+            .chat_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("会话 {}", peer.id));
+        let chat_type = req
+            .chat_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| peer.kind.as_str().to_string());
+        let chat_username = req
+            .chat_username
+            .map(|s| s.trim().trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty());
+        let base_dir = req
+            .output_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_export_dir);
+        fs_create_dir_all(&base_dir).map_err(|e| map_err("创建导出根目录失败", e))?;
+        let safe_title = sanitize_component(&title);
+        let stamp = backup_dir_timestamp(now_unix_secs());
+        let mut candidate = base_dir.join(format!("{safe_title}_{stamp}"));
+        let mut suffix = 2u32;
+        while candidate.exists() {
+            candidate = base_dir.join(format!("{safe_title}_{stamp}_{suffix}"));
+            suffix += 1;
+        }
+        let output_dir = candidate.display().to_string();
+
+        let seq = self.job_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let job_id = format!("bk-{}-{seq}", now_ms_secs());
+        let now = now_ms_secs();
+        let record = BackupJobRecord {
+            id: job_id.clone(),
+            namespace: namespace.to_string(),
+            peer: req.peer.clone(),
+            chat_title: title,
+            chat_username,
+            chat_type,
+            start,
+            end,
+            export_html: req.export_html,
+            export_json: req.export_json,
+            download_media: req.download_media,
+            output_dir,
+            state: "running".to_string(),
+            phase: "scanning".to_string(),
+            messages: 0,
+            media_total: 0,
+            media_done: 0,
+            media_failed: 0,
+            media_skipped: 0,
+            current: None,
+            error: None,
+            html_entry: None,
+            json_path: None,
+            failed_media: Vec::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        {
+            let mut jobs = self
+                .backup_jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            jobs.insert(0, record.clone());
+            if jobs.len() > 60 {
+                let keep = jobs.len() - 60;
+                let removable: Vec<String> = jobs
+                    .iter()
+                    .skip(60)
+                    .filter(|job| job.state != "running")
+                    .map(|job| job.id.clone())
+                    .collect();
+                for id in removable.into_iter().take(keep) {
+                    jobs.retain(|job| job.id != id);
+                }
+            }
+        }
+        self.persist_backup_jobs()?;
+        let opts = backup_options_from_record(&record)?;
+        let cancel = CancelToken::new();
+        self.spawn_backup_job(record.clone(), engine, opts, cancel);
+        Ok(record)
+    }
+
+    fn spawn_backup_job(
+        &self,
+        record: BackupJobRecord,
+        engine: Arc<EngineHandle>,
+        opts: ChatBackupOptions,
+        cancel: CancelToken,
+    ) {
+        let job_id = record.id.clone();
+        self.backup_active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id.clone(), cancel.clone());
+        let jobs = Arc::clone(&self.backup_jobs);
+        let active = Arc::clone(&self.backup_active);
+        let app = self.app.get().cloned();
+        let store_path = backup_store_path(&self.data_dir);
+        let cb_jobs = Arc::clone(&jobs);
+        let cb_app = app.clone();
+        let cb_job_id = job_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let progress = move |prog: ChatBackupProgress| {
+                let updated = {
+                    let mut guard = cb_jobs.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.iter_mut().find(|job| job.id == cb_job_id).map(|job| {
+                        job.phase = prog.phase.clone();
+                        job.messages = prog.messages;
+                        job.media_total = prog.media_total;
+                        job.media_done = prog.media_done;
+                        job.media_failed = prog.media_failed;
+                        job.media_skipped = prog.media_skipped;
+                        job.current = prog.current.clone();
+                        job.updated_at_ms = now_ms_secs();
+                        job.clone()
+                    })
+                };
+                if let (Some(job), Some(app)) = (updated, cb_app.as_ref()) {
+                    let _ = app.emit("backup://progress", &job);
+                }
+            };
+            let result: Result<ChatBackupSummary, EngineError> =
+                run_chat_backup(&engine, opts, &cancel, &progress).await;
+            active
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id);
+            let finished = {
+                let mut guard = jobs.lock().unwrap_or_else(|p| p.into_inner());
+                guard.iter_mut().find(|job| job.id == job_id).map(|job| {
+                    match &result {
+                        Ok(summary) => {
+                            job.state = "completed".to_string();
+                            job.phase = "completed".to_string();
+                            job.messages = summary.messages;
+                            job.media_total = summary.media_total;
+                            job.media_done = summary.media_done;
+                            job.media_failed = summary.media_failed;
+                            job.media_skipped = summary.media_skipped;
+                            job.current = None;
+                            job.error = None;
+                            job.html_entry = summary
+                                .html_entry
+                                .as_ref()
+                                .map(|path| path.display().to_string());
+                            job.json_path = summary
+                                .json_path
+                                .as_ref()
+                                .map(|path| path.display().to_string());
+                            job.failed_media = summary.failed_media.clone();
+                        }
+                        Err(err) if err.is_canceled() => {
+                            job.state = "paused".to_string();
+                            job.current = None;
+                            job.error = None;
+                        }
+                        Err(err) => {
+                            if job.state == "paused" {
+                                // A reconnect/namespace switch paused the job right before
+                                // the old engine shut down; keep it resumable.
+                                job.current = None;
+                            } else {
+                                job.state = "failed".to_string();
+                                job.current = None;
+                                job.error = Some(format!("备份导出失败：{err}"));
+                            }
+                        }
+                    }
+                    job.updated_at_ms = now_ms_secs();
+                    job.clone()
+                })
+            };
+            if let Some(job) = &finished {
+                let snapshot = jobs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let _ = save_backup_jobs(&store_path, &snapshot);
+                if let Some(app) = app.as_ref() {
+                    let _ = app.emit("backup://finished", job);
+                }
+            }
+        });
+    }
+
+    pub fn pause_backup_job(&self, job_id: String) -> Result<BackupJobRecord, String> {
+        let updated = {
+            let mut jobs = self
+                .backup_jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let job = jobs
+                .iter_mut()
+                .find(|job| job.id == job_id)
+                .ok_or("备份任务不存在")?;
+            if job.state != "running" {
+                return Err("该备份任务当前不在运行中".to_string());
+            }
+            job.state = "paused".to_string();
+            job.current = None;
+            job.updated_at_ms = now_ms_secs();
+            job.clone()
+        };
+        let token = self
+            .backup_active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&job_id)
+            .cloned();
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.persist_backup_jobs()?;
+        if let Some(app) = self.app.get() {
+            let _ = app.emit("backup://finished", &updated);
+        }
+        Ok(updated)
+    }
+
+    pub async fn resume_backup_job(&self, job_id: String) -> Result<BackupJobRecord, String> {
+        self.ensure_ready()?;
+        let record = self
+            .backup_jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|job| job.id == job_id)
+            .cloned()
+            .ok_or("备份任务不存在")?;
+        if !matches!(record.state.as_str(), "paused" | "failed") {
+            return Err("只有已暂停或失败的备份任务可以继续".to_string());
+        }
+        let (engine, namespace) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            (Arc::clone(&inner.engine), inner.namespace.to_string())
+        };
+        if record.namespace != namespace {
+            return Err(format!(
+                "该备份属于命名空间 {}，请先在「账号」页切换到该账号再继续导出",
+                record.namespace
+            ));
+        }
+        let opts = backup_options_from_record(&record)?;
+        let updated = {
+            let mut jobs = self
+                .backup_jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let job = jobs
+                .iter_mut()
+                .find(|job| job.id == job_id)
+                .ok_or("备份任务不存在")?;
+            job.state = "running".to_string();
+            job.error = None;
+            job.current = None;
+            job.updated_at_ms = now_ms_secs();
+            job.clone()
+        };
+        self.persist_backup_jobs()?;
+        let cancel = CancelToken::new();
+        self.spawn_backup_job(updated.clone(), engine, opts, cancel);
+        Ok(updated)
+    }
+
+    pub fn remove_backup_job(&self, job_id: String) -> Result<(), String> {
+        if let Some(token) = self
+            .backup_active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&job_id)
+            .cloned()
+        {
+            token.cancel();
+        }
+        {
+            let mut jobs = self
+                .backup_jobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let before = jobs.len();
+            jobs.retain(|job| job.id != job_id);
+            if jobs.len() == before {
+                return Err("备份任务不存在".to_string());
+            }
+        }
+        self.persist_backup_jobs()
+    }
+
+    pub fn open_backup_dir(&self, job_id: String) -> Result<(), String> {
+        let dir = self
+            .backup_jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|job| job.id == job_id)
+            .map(|job| PathBuf::from(&job.output_dir))
+            .ok_or("备份任务不存在")?;
+        if !dir.is_dir() {
+            return Err("导出目录已不存在".to_string());
+        }
+        open_directory_in_file_manager(&dir)
+    }
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -2448,6 +3026,57 @@ fn sanitize_component(raw: &str) -> String {
         "download.bin".to_string()
     } else {
         final_name.to_string()
+    }
+}
+
+fn fs_create_dir_all(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+fn open_directory_in_file_manager(dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg(dir);
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(dir);
+        cmd
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(dir);
+        cmd
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| map_err("无法打开导出目录", e))
+}
+
+/// Default root for chat backups: `TDLN_EXPORT_DIR` if set, otherwise
+/// `Downloads\TDL Next Export` under the user profile.
+fn default_export_dir() -> PathBuf {
+    if let Ok(value) = std::env::var("TDLN_EXPORT_DIR") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    match home {
+        Some(home) => {
+            let downloads = home.join("Downloads");
+            let base = if downloads.is_dir() { downloads } else { home };
+            base.join("TDL Next Export")
+        }
+        None => PathBuf::from("exports"),
     }
 }
 

@@ -385,7 +385,7 @@ pub(crate) fn extract_messages_from_tl(
     extract_messages_from_tl_filtered(raw, fallback_peer, false, Some(session))
 }
 
-fn resolve_tl_message_peer(
+pub(crate) fn resolve_tl_message_peer(
     peer_id: &tl::enums::Peer,
     fallback_peer: &PeerRefData,
     chats: &[tl::enums::Chat],
@@ -538,7 +538,7 @@ fn extract_messages_from_tl_filtered(
     extracted
 }
 
-fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<MediaSummary> {
+pub(crate) fn extract_media(media: &tl::enums::MessageMedia, origin: OriginRef) -> Option<MediaSummary> {
     match media {
         tl::enums::MessageMedia::Document(doc_wrap) => {
             let Some(tl::enums::Document::Document(doc)) = &doc_wrap.document else {

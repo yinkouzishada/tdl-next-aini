@@ -6,6 +6,7 @@
 //! [`net_status`] for connection progress.
 
 mod auth;
+mod backup;
 mod cdn;
 mod chunk;
 mod cooldown;
@@ -29,6 +30,10 @@ mod types;
 #[doc(hidden)]
 pub use async_trait::async_trait;
 pub use auth::{AuthOutcome, CodeToken, PasswordChallenge, QrLoginStep};
+pub use backup::{
+    BackupForward, BackupMedia, BackupMessage, BackupPage, BackupPoll, BackupPollOption,
+    BackupSender,
+};
 pub use cdn::compute_rsa_fingerprint;
 pub use chunk::{
     BIG_FILE_THRESHOLD, ChunkSpec, MAX_DOWNLOAD_CHUNK_SIZE, MAX_PLANNED_CHUNKS,

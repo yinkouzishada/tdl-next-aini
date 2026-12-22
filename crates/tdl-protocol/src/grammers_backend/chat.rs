@@ -3,6 +3,7 @@ use grammers_tl_types as tl;
 
 use super::{GrammersBackend, tag_flood_dc};
 use crate::error::ProtocolError;
+use crate::backup::{BackupPage, extract_backup_page};
 use crate::fileref::{
     extract_messages_from_tl, fetch_messages, refresh_origin_media, to_input_peer,
 };
@@ -52,6 +53,27 @@ impl ChatBackend for GrammersBackend {
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError> {
         self.message_page(peer, Some(msg_id), query).await
+    }
+
+    async fn get_backup_page(
+        &self,
+        peer: &PeerRefData,
+        query: HistoryQuery,
+    ) -> Result<BackupPage, ProtocolError> {
+        let req = tl::functions::messages::GetHistory {
+            peer: to_input_peer(peer),
+            offset_id: query.offset_id,
+            offset_date: query.offset_date,
+            add_offset: query.add_offset,
+            limit: query.limit,
+            max_id: 0,
+            min_id: query.min_id,
+            hash: 0,
+        };
+        let raw = self
+            .invoke_home_with_optional_takeout(req, query.takeout_id)
+            .await?;
+        Ok(extract_backup_page(raw, peer, &self.session))
     }
 
     async fn get_linked_chat(
