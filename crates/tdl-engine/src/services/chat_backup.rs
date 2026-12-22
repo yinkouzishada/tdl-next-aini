@@ -6,14 +6,18 @@
 //! service in `services::backup`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tdl_core::MediaDescriptor;
-use tdl_protocol::{BackupMessage, BackupSender, HistoryQuery, MediaSummary, PeerRefData};
+use tdl_core::{MediaDescriptor, TransferId};
+use tdl_protocol::{
+    BackupMessage, BackupSender, HistoryQuery, MediaSummary, PeerRefData,
+};
 
 use crate::engine::EngineHandle;
 use crate::error::EngineError;
@@ -27,6 +31,16 @@ mod render;
 const STATE_SCHEMA: &str = "tdl-next.chat-backup-state";
 const STATE_VERSION: u32 = 1;
 const WORK_DIR_NAME: &str = ".tdln-export";
+
+/// History pages fetched concurrently during the scan phase. Pages are partitioned
+/// into disjoint message-ID ranges so the scan is not serialized behind one RPC at a time.
+const SCAN_WORKERS: usize = 6;
+/// Number of pages between durable checkpoints (log fsync + state.json).
+const SCAN_CHECKPOINT_PAGES: usize = 8;
+/// Media files downloaded concurrently in the media phase.
+const MEDIA_WORKERS: usize = 4;
+/// Buffered media status lines before flushing/syncing media_status.jsonl.
+const MEDIA_STATUS_FLUSH_EVERY: usize = 16;
 
 const PHASE_SCANNING: &str = "scanning";
 const PHASE_MEDIA: &str = "media";
@@ -105,8 +119,24 @@ struct ExportState {
     messages: usize,
     media_total: usize,
     senders: BTreeMap<String, BackupSender>,
+    /// Parallel scan work units. Empty on states written by v1.1.0 builds, which
+    /// have a single `cursor_offset_id`; those are upgraded on resume.
+    #[serde(default)]
+    scan_ranges: Vec<ScanRangeState>,
     created_at_ms: i64,
     updated_at_ms: i64,
+}
+
+/// One disjoint message-ID interval `[lo, hi)` scanned concurrently with the others.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScanRangeState {
+    lo: i32,
+    hi: i32,
+    /// Next `offset_id` (ids strictly below it are still pending); 0 means start at `hi`.
+    #[serde(default)]
+    next_offset_id: i32,
+    #[serde(default)]
+    done: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,18 +231,35 @@ fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, Eng
     Ok(out)
 }
 
-fn append_block(path: &Path, block: &str) -> Result<(), EngineError> {
-    if block.is_empty() {
-        return Ok(());
-    }
-    let mut file = OpenOptions::new()
+fn open_append(path: &Path) -> Result<BufWriter<File>, EngineError> {
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| EngineError::Io(format!("打开 {} 失败: {e}", path.display())))?;
-    file.write_all(block.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|e| EngineError::Io(format!("写入 {} 失败: {e}", path.display())))
+    Ok(BufWriter::with_capacity(64 * 1024, file))
+}
+
+fn flush_writer(writer: &mut BufWriter<File>, label: &str) -> Result<(), EngineError> {
+    writer
+        .flush()
+        .map_err(|e| EngineError::Io(format!("刷新{label}失败: {e}")))?;
+    writer
+        .get_ref()
+        .sync_data()
+        .map_err(|e| EngineError::Io(format!("同步{label}失败: {e}")))
+}
+
+fn flush_export_logs(
+    message_writer: &mut BufWriter<File>,
+    media_writer: &mut BufWriter<File>,
+    work_dir: &Path,
+    state: &mut ExportState,
+) -> Result<(), EngineError> {
+    flush_writer(message_writer, "消息日志")?;
+    flush_writer(media_writer, "媒体索引")?;
+    state.updated_at_ms = now_ms();
+    save_state(work_dir, state)
 }
 
 fn load_media_statuses(work: &Path) -> Result<BTreeMap<i32, MediaStatus>, EngineError> {
@@ -223,17 +270,133 @@ fn load_media_statuses(work: &Path) -> Result<BTreeMap<i32, MediaStatus>, Engine
     Ok(map)
 }
 
-fn append_media_status(
-    work: &Path,
-    statuses: &mut BTreeMap<i32, MediaStatus>,
-    status: MediaStatus,
-) -> Result<(), EngineError> {
-    let mut line = serde_json::to_string(&status)
-        .map_err(|e| EngineError::Io(format!("序列化媒体状态失败: {e}")))?;
-    line.push('\n');
-    append_block(&media_status_path(work), &line)?;
-    statuses.insert(status.message_id, status);
-    Ok(())
+/// Partitions the remaining IDs `[0, max_id)` into up to [`SCAN_WORKERS`] disjoint
+/// intervals that can be paged concurrently. Small histories stay in one range.
+fn split_scan_ranges(max_id: i32) -> Vec<ScanRangeState> {
+    if max_id <= 0 {
+        return Vec::new();
+    }
+    let workers = if max_id < 500 {
+        1
+    } else {
+        SCAN_WORKERS.min(max_id as usize)
+    } as i64;
+    let mut ranges = Vec::with_capacity(workers as usize);
+    for k in 0..workers {
+        let lo = (i64::from(max_id) * k / workers) as i32;
+        let hi = (i64::from(max_id) * (k + 1) / workers) as i32;
+        if hi > lo {
+            ranges.push(ScanRangeState {
+                lo,
+                hi,
+                next_offset_id: 0,
+                done: false,
+            });
+        }
+    }
+    ranges
+}
+
+/// Stable task ID for one backup media file, derived from namespace + output dir +
+/// message ID so a paused download resumes its `.part` staging file with the same task
+/// row across runs, while separate exports never collide.
+fn backup_media_task_id(namespace: &str, output_dir: &Path, message_id: i32) -> TransferId {
+    fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+        let mut hash = seed;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let mut key = Vec::with_capacity(64);
+    key.extend_from_slice(namespace.as_bytes());
+    key.push(0);
+    key.extend_from_slice(output_dir.to_string_lossy().as_bytes());
+    key.push(0);
+    key.extend_from_slice(&message_id.to_le_bytes());
+    let low = fnv1a(0xcbf2_9ce4_8422_2325, &key);
+    let high = fnv1a(0x9e37_79b9_7f4a_7c15, &key);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&low.to_le_bytes());
+    bytes[8..].copy_from_slice(&high.to_le_bytes());
+    // Deterministic (non-v4) marker so these IDs cannot be mistaken for random task IDs.
+    bytes[0] = (bytes[0] & 0x3f) | 0x80;
+    if bytes.iter().all(|&byte| byte == 0) {
+        bytes[15] = 1;
+    }
+    TransferId::from_bytes(bytes)
+}
+
+/// Filters one page of messages by the export range/seen sets, stamps media entries and
+/// serializes JSONL lines. Shared by the initial page and the concurrent range workers.
+#[allow(clippy::too_many_arguments)]
+fn ingest_page(
+    state: &mut ExportState,
+    seen_messages: &mut HashSet<i32>,
+    seen_media: &mut HashSet<i32>,
+    start: Option<i32>,
+    end: Option<i32>,
+    messages: Vec<BackupMessage>,
+    senders: Vec<BackupSender>,
+) -> Result<(String, String, bool), EngineError> {
+    let mut message_lines = String::new();
+    let mut media_lines = String::new();
+    let mut reached_start = false;
+    let mut new_messages: Vec<i32> = Vec::new();
+    let mut new_media: Vec<i32> = Vec::new();
+    let mut pending_messages: HashSet<i32> = HashSet::new();
+    let mut pending_media: HashSet<i32> = HashSet::new();
+
+    for message in messages {
+        if start.is_some_and(|s| message.date < s) {
+            reached_start = true;
+            break;
+        }
+        if end.is_some_and(|e| message.date > e) {
+            continue;
+        }
+        if seen_messages.contains(&message.id) || !pending_messages.insert(message.id) {
+            continue;
+        }
+        if let Some(download) = message.download.clone()
+            && !seen_media.contains(&message.id)
+            && pending_media.insert(message.id)
+        {
+            let kind = message
+                .media
+                .as_ref()
+                .map(|m| m.kind.as_str())
+                .unwrap_or("file");
+            let entry = build_media_entry(message.id, kind, &download)?;
+            media_lines.push_str(
+                &serde_json::to_string(&entry).map_err(|e| {
+                    EngineError::Io(format!("序列化媒体索引失败: {e}"))
+                })?,
+            );
+            media_lines.push('\n');
+            new_media.push(message.id);
+        }
+        message_lines.push_str(
+            &serde_json::to_string(&message)
+                .map_err(|e| EngineError::Io(format!("序列化备份消息失败: {e}")))?,
+        );
+        message_lines.push('\n');
+        new_messages.push(message.id);
+    }
+
+    for id in new_messages {
+        seen_messages.insert(id);
+    }
+    for id in new_media {
+        seen_media.insert(id);
+    }
+    state.messages = state.messages.max(seen_messages.len());
+    state.media_total = seen_media.len();
+    for sender in senders {
+        state.senders.entry(sender.key.clone()).or_insert(sender);
+    }
+    Ok((message_lines, media_lines, reached_start))
 }
 
 fn sanitize_file_name(raw: &str) -> String {
@@ -364,6 +527,606 @@ fn summary_from_files(
     })
 }
 
+// ---------------- Phase 1: concurrent history scan ----------------
+
+struct ScanWorker {
+    engine: EngineHandle,
+    cancel: CancelToken,
+    peer: PeerRefData,
+    start: Option<i32>,
+    end: Option<i32>,
+    range_index: usize,
+    lo: i32,
+    hi: i32,
+    offset_id: i32,
+}
+
+struct ScanPageOutcome {
+    range_index: usize,
+    next_offset_id: i32,
+    done: bool,
+    messages: Vec<BackupMessage>,
+    senders: Vec<BackupSender>,
+}
+
+enum ScanEvent {
+    Page(ScanPageOutcome),
+    Canceled,
+    Failed(EngineError),
+}
+
+async fn run_scan_worker(worker: ScanWorker, tx: tokio::sync::mpsc::Sender<ScanEvent>) {
+    let mut offset_id = worker.offset_id;
+    loop {
+        if worker.cancel.is_cancelled() {
+            let _ = tx.send(ScanEvent::Canceled).await;
+            return;
+        }
+        let query = HistoryQuery {
+            offset_id,
+            offset_date: 0,
+            add_offset: 0,
+            limit: 100,
+            min_id: 0,
+            takeout_id: None,
+        };
+        let page = match retry_rpc(&worker.engine, None, &worker.cancel, || {
+            worker.engine.backend().get_backup_page(&worker.peer, query.clone())
+        })
+        .await
+        {
+            Ok(page) => page,
+            Err(err) if err.is_canceled() => {
+                let _ = tx.send(ScanEvent::Canceled).await;
+                return;
+            }
+            Err(err) => {
+                let _ = tx.send(ScanEvent::Failed(err)).await;
+                return;
+            }
+        };
+
+        let raw_last = page.raw_last_id;
+        let mut reached_start = false;
+        let mut below_range = false;
+        let mut kept = Vec::new();
+        for message in page.messages {
+            // Pages are ordered newest-first, so once the start bound is crossed every
+            // remaining entry in this range is outside the export window.
+            if worker.start.is_some_and(|s| message.date < s) {
+                reached_start = true;
+                break;
+            }
+            if worker.end.is_some_and(|e| message.date > e) {
+                continue;
+            }
+            if message.id >= worker.hi {
+                continue;
+            }
+            if message.id < worker.lo {
+                below_range = true;
+                continue;
+            }
+            kept.push(message);
+        }
+        let done = raw_last <= 0 || reached_start || below_range || raw_last <= worker.lo;
+        if !done && raw_last >= offset_id {
+            let _ = tx
+                .send(ScanEvent::Failed(EngineError::Protocol(
+                    "备份历史分页游标没有前进".to_string(),
+                )))
+                .await;
+            return;
+        }
+        let outcome = ScanPageOutcome {
+            range_index: worker.range_index,
+            next_offset_id: if done { 0 } else { raw_last },
+            done,
+            messages: kept,
+            senders: page.senders,
+        };
+        if tx.send(ScanEvent::Page(outcome)).await.is_err() {
+            return;
+        }
+        if done {
+            return;
+        }
+        offset_id = raw_last;
+    }
+}
+
+/// Scans all pending ranges with concurrent workers; the coordinator owns all disk
+/// writes, dedupe sets, progress callbacks and durable checkpoints.
+#[allow(clippy::too_many_arguments)]
+async fn scan_ranges(
+    engine: &EngineHandle,
+    opts: &ChatBackupOptions,
+    work_dir: &Path,
+    state: &mut ExportState,
+    seen_messages: &mut HashSet<i32>,
+    seen_media: &mut HashSet<i32>,
+    message_writer: &mut BufWriter<File>,
+    media_writer: &mut BufWriter<File>,
+    cancel: &CancelToken,
+    progress: &(dyn Fn(ChatBackupProgress) + Send + Sync),
+) -> Result<(), EngineError> {
+    let pending: Vec<usize> = state
+        .scan_ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, range)| !range.done)
+        .map(|(index, _)| index)
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let scan_cancel = cancel.child_token();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ScanEvent>(64);
+    let mut handles = Vec::with_capacity(pending.len());
+    for &index in &pending {
+        let range = &state.scan_ranges[index];
+        let worker = ScanWorker {
+            engine: engine.clone(),
+            cancel: scan_cancel.clone(),
+            peer: opts.peer.clone(),
+            start: opts.start,
+            end: opts.end,
+            range_index: index,
+            lo: range.lo,
+            hi: range.hi,
+            offset_id: if range.next_offset_id > 0 {
+                range.next_offset_id
+            } else {
+                range.hi
+            },
+        };
+        let worker_tx = tx.clone();
+        handles.push(tokio::spawn(async move {
+            run_scan_worker(worker, worker_tx).await;
+        }));
+    }
+    drop(tx);
+
+    let mut active = pending.len();
+    let mut pages_since_checkpoint = 0usize;
+    let mut last_checkpoint = Instant::now();
+    let mut last_progress = Instant::now() - Duration::from_secs(1);
+    let mut failure: Option<EngineError> = None;
+    let mut canceled = false;
+
+    while active > 0 {
+        let event = match rx.recv().await {
+            Some(event) => event,
+            None => {
+                failure = Some(EngineError::Io("扫描工作线程意外退出".to_string()));
+                break;
+            }
+        };
+        match event {
+            ScanEvent::Page(outcome) => {
+                let (message_lines, media_lines, reached_start) = match ingest_page(
+                    state,
+                    seen_messages,
+                    seen_media,
+                    opts.start,
+                    opts.end,
+                    outcome.messages,
+                    outcome.senders,
+                ) {
+                    Ok(ingested) => ingested,
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                };
+                if let Err(err) = message_writer
+                    .write_all(message_lines.as_bytes())
+                    .and_then(|_| media_writer.write_all(media_lines.as_bytes()))
+                    .map_err(|e| EngineError::Io(format!("写入导出日志失败: {e}")))
+                {
+                    failure = Some(err);
+                    break;
+                }
+                let range = &mut state.scan_ranges[outcome.range_index];
+                range.next_offset_id = outcome.next_offset_id;
+                range.done = outcome.done || reached_start;
+                if outcome.done {
+                    active -= 1;
+                }
+                pages_since_checkpoint += 1;
+                let now = Instant::now();
+                let range_done = outcome.done;
+                if pages_since_checkpoint >= SCAN_CHECKPOINT_PAGES
+                    || now.duration_since(last_checkpoint) >= Duration::from_millis(800)
+                    || active == 0
+                    || range_done
+                {
+                    if let Err(err) =
+                        flush_export_logs(message_writer, media_writer, work_dir, state)
+                    {
+                        failure = Some(err);
+                        break;
+                    }
+                    pages_since_checkpoint = 0;
+                    last_checkpoint = now;
+                }
+                if active == 0 || now.duration_since(last_progress) >= Duration::from_millis(120) {
+                    last_progress = now;
+                    progress(ChatBackupProgress {
+                        phase: PHASE_SCANNING.to_string(),
+                        messages: state.messages,
+                        media_total: state.media_total,
+                        ..Default::default()
+                    });
+                }
+            }
+            ScanEvent::Canceled => {
+                canceled = true;
+                break;
+            }
+            ScanEvent::Failed(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+
+    drop(rx);
+    if canceled || failure.is_some() {
+        scan_cancel.cancel();
+        for handle in &handles {
+            handle.abort();
+        }
+        // Keep whatever was already ingested durable so a later resume skips it.
+        let _ = flush_export_logs(message_writer, media_writer, work_dir, state);
+        return Err(if canceled {
+            EngineError::Canceled
+        } else {
+            failure.unwrap_or(EngineError::Canceled)
+        });
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    flush_export_logs(message_writer, media_writer, work_dir, state)?;
+    Ok(())
+}
+
+// ---------------- Phase 2: concurrent media downloads ----------------
+
+struct MediaWork {
+    entry: MediaIndexEntry,
+    dest: PathBuf,
+    base_dir: PathBuf,
+    file_name: PathBuf,
+    task_id: TransferId,
+}
+
+#[derive(Clone)]
+struct MediaSnapshot {
+    done: usize,
+    failed: usize,
+    skipped: usize,
+    current: Option<String>,
+}
+
+struct MediaState {
+    statuses: BTreeMap<i32, MediaStatus>,
+    writer: BufWriter<File>,
+    unflushed: usize,
+    done: usize,
+    failed: usize,
+    skipped: usize,
+}
+
+impl MediaState {
+    fn snapshot(&self, current: Option<String>) -> MediaSnapshot {
+        MediaSnapshot {
+            done: self.done,
+            failed: self.failed,
+            skipped: self.skipped,
+            current,
+        }
+    }
+
+    fn record(&mut self, status: MediaStatus) -> Result<MediaSnapshot, EngineError> {
+        let mut line = serde_json::to_string(&status)
+            .map_err(|e| EngineError::Io(format!("序列化媒体状态失败: {e}")))?;
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .map_err(|e| EngineError::Io(format!("写入媒体状态日志失败: {e}")))?;
+        match status.status.as_str() {
+            "done" => self.done += 1,
+            "skipped" => self.skipped += 1,
+            "failed" => self.failed += 1,
+            _ => {}
+        }
+        let current = Some(status.path.as_deref().map(str::to_string).unwrap_or_else(|| status.message_id.to_string()));
+        self.statuses.insert(status.message_id, status);
+        self.unflushed += 1;
+        if self.unflushed >= MEDIA_STATUS_FLUSH_EVERY {
+            self.flush()?;
+        }
+        Ok(self.snapshot(current))
+    }
+
+    fn flush(&mut self) -> Result<(), EngineError> {
+        if self.unflushed == 0 {
+            return Ok(());
+        }
+        flush_writer(&mut self.writer, "媒体状态日志")?;
+        self.unflushed = 0;
+        Ok(())
+    }
+}
+
+struct MediaShared {
+    items: Vec<MediaWork>,
+    next: AtomicUsize,
+    inner: StdMutex<MediaState>,
+}
+
+async fn run_media_worker(
+    engine: EngineHandle,
+    opts: ChatBackupOptions,
+    shared: Arc<MediaShared>,
+    cancel: CancelToken,
+    tx: tokio::sync::mpsc::Sender<MediaSnapshot>,
+) -> Result<(), EngineError> {
+    enum Step {
+        Ready(MediaSnapshot),
+        Download,
+    }
+
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let index = shared.next.fetch_add(1, Ordering::Relaxed);
+        let Some(work) = shared.items.get(index) else {
+            return Ok(());
+        };
+        let entry = &work.entry;
+
+        let step = {
+            let mut guard = shared
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let existing = guard
+                .statuses
+                .get(&entry.message_id)
+                .map(|status| status.status.clone());
+            match existing.as_deref() {
+                Some("done") if file_matches(&work.dest, entry.media.size) => {
+                    guard.done += 1;
+                    Step::Ready(guard.snapshot(Some(entry.file_name.clone())))
+                }
+                Some("skipped") => {
+                    guard.skipped += 1;
+                    Step::Ready(guard.snapshot(Some(entry.file_name.clone())))
+                }
+                _ => {
+                    if file_matches(&work.dest, entry.media.size) {
+                        let snapshot = guard.record(MediaStatus {
+                            message_id: entry.message_id,
+                            status: "done".to_string(),
+                            path: Some(entry.relative_path.clone()),
+                            bytes: fs::metadata(&work.dest).ok().map(|meta| meta.len()),
+                            error: None,
+                        })?;
+                        Step::Ready(snapshot)
+                    } else if opts
+                        .max_media_bytes
+                        .is_some_and(|limit| entry.media.size.is_some_and(|size| size > limit))
+                    {
+                        let snapshot = guard.record(MediaStatus {
+                            message_id: entry.message_id,
+                            status: "skipped".to_string(),
+                            path: None,
+                            bytes: None,
+                            error: Some("超过单文件大小上限".to_string()),
+                        })?;
+                        Step::Ready(snapshot)
+                    } else {
+                        Step::Download
+                    }
+                }
+            }
+        };
+
+        let snapshot = match step {
+            Step::Ready(snapshot) => snapshot,
+            Step::Download => {
+                let request = KernelDownloadRequest {
+                    task_id: Some(work.task_id),
+                    namespace: engine.config().app.namespace.clone(),
+                    media: MediaDescriptor {
+                        file_name: Some(entry.file_name.clone()),
+                        mime_type: entry.media.mime_type.clone(),
+                        size: entry.media.size,
+                        location: entry.media.location.clone(),
+                        origin: entry.media.origin.clone(),
+                    },
+                    base_dir: work.base_dir.clone(),
+                    relative_path: work.file_name.clone(),
+                    create_base_dir: true,
+                    overwrite: work.dest.exists(),
+                    restart: false,
+                    pause_on_cancel: true,
+                    takeout: None,
+                };
+                match engine.run_download(request, cancel.clone()).await {
+                    Ok(result) => {
+                        let mut guard = shared
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.record(MediaStatus {
+                            message_id: entry.message_id,
+                            status: "done".to_string(),
+                            path: Some(entry.relative_path.clone()),
+                            bytes: Some(result.total_bytes),
+                            error: None,
+                        })?
+                    }
+                    Err(err) if err.is_canceled() || cancel.is_cancelled() => return Ok(()),
+                    Err(err) => {
+                        let mut guard = shared
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.record(MediaStatus {
+                            message_id: entry.message_id,
+                            status: "failed".to_string(),
+                            path: None,
+                            bytes: None,
+                            error: Some(err.to_string()),
+                        })?
+                    }
+                }
+            }
+        };
+        if tx.send(snapshot).await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+/// Downloads all pending media files with a small worker pool. Engine-side limits
+/// (`app.limit`, per-file chunk concurrency) still apply underneath.
+#[allow(clippy::too_many_arguments)]
+async fn download_media_parallel(
+    engine: &EngineHandle,
+    opts: &ChatBackupOptions,
+    namespace: &str,
+    work_dir: &Path,
+    entries: &BTreeMap<i32, MediaIndexEntry>,
+    statuses: &mut BTreeMap<i32, MediaStatus>,
+    state: &mut ExportState,
+    cancel: &CancelToken,
+    progress: &(dyn Fn(ChatBackupProgress) + Send + Sync),
+) -> Result<(), EngineError> {
+    let media_total = entries.len();
+    let mut items = Vec::with_capacity(media_total);
+    for entry in entries.values() {
+        let dest = opts.output_dir.join(&entry.relative_path);
+        let base_dir = dest
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| opts.output_dir.clone());
+        let file_name = dest
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&entry.file_name));
+        let task_id = backup_media_task_id(namespace, &opts.output_dir, entry.message_id);
+        items.push(MediaWork {
+            entry: entry.clone(),
+            dest,
+            base_dir,
+            file_name,
+            task_id,
+        });
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    let shared = Arc::new(MediaShared {
+        items,
+        next: AtomicUsize::new(0),
+        inner: StdMutex::new(MediaState {
+            statuses: statuses.clone(),
+            writer: open_append(&media_status_path(work_dir))?,
+            unflushed: 0,
+            done: 0,
+            failed: 0,
+            skipped: 0,
+        }),
+    });
+
+    let workers = MEDIA_WORKERS.min(media_total).max(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<MediaSnapshot>(256);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        handles.push(tokio::spawn(run_media_worker(
+            engine.clone(),
+            opts.clone(),
+            Arc::clone(&shared),
+            cancel.clone(),
+            tx.clone(),
+        )));
+    }
+    drop(tx);
+
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut latest: Option<MediaSnapshot> = None;
+    while let Some(snapshot) = rx.recv().await {
+        latest = Some(snapshot);
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            last_emit = Instant::now();
+            if let Some(snapshot) = &latest {
+                progress(ChatBackupProgress {
+                    phase: PHASE_MEDIA.to_string(),
+                    messages: state.messages,
+                    media_total,
+                    media_done: snapshot.done,
+                    media_failed: snapshot.failed,
+                    media_skipped: snapshot.skipped,
+                    current: snapshot.current.clone(),
+                });
+            }
+        }
+    }
+
+    let mut worker_error: Option<EngineError> = None;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                worker_error.get_or_insert(err);
+            }
+            Err(join_err) => {
+                worker_error.get_or_insert(EngineError::Io(format!(
+                    "媒体下载工作线程异常退出: {join_err}"
+                )));
+            }
+        }
+    }
+
+    let (flush_result, snapshot, final_statuses) = {
+        let mut guard = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let flush_result = guard.flush();
+        let snapshot = guard.snapshot(latest.and_then(|s| s.current));
+        (flush_result, snapshot, guard.statuses.clone())
+    };
+    *statuses = final_statuses;
+    if let Some(err) = worker_error {
+        return Err(err);
+    }
+    flush_result?;
+    if cancel.is_cancelled() {
+        state.updated_at_ms = now_ms();
+        save_state(work_dir, state)?;
+        return Err(EngineError::Canceled);
+    }
+    progress(ChatBackupProgress {
+        phase: PHASE_MEDIA.to_string(),
+        messages: state.messages,
+        media_total,
+        media_done: snapshot.done,
+        media_failed: snapshot.failed,
+        media_skipped: snapshot.skipped,
+        current: snapshot.current,
+    });
+    Ok(())
+}
+
 /// Runs (or resumes) a single-chat backup into `opts.output_dir`.
 ///
 /// The export is resumable:
@@ -435,7 +1198,7 @@ pub async fn run_chat_backup(
         ExportState {
             schema: STATE_SCHEMA.to_string(),
             version: STATE_VERSION,
-            namespace,
+            namespace: namespace.clone(),
             peer: opts.peer.clone(),
             chat_title: opts.chat_title.clone(),
             chat_username: opts.chat_username.clone(),
@@ -452,6 +1215,7 @@ pub async fn run_chat_backup(
             messages: 0,
             media_total: 0,
             senders: BTreeMap::new(),
+            scan_ranges: Vec::new(),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
         }
@@ -472,98 +1236,86 @@ pub async fn run_chat_backup(
     state.media_total = seen_media.len();
     let mut statuses = load_media_statuses(&work_dir)?;
 
-    // ---------------- Phase 1: scan history pages ----------------
+    // ---------------- Phase 1: concurrent history scan ----------------
     if !state.scan_done {
         state.phase = PHASE_SCANNING.to_string();
-        let mut query = HistoryQuery {
-            offset_id: state.cursor_offset_id,
-            offset_date: state.cursor_offset_date,
-            add_offset: 0,
-            limit: 100,
-            min_id: 0,
-            takeout_id: None,
-        };
-        loop {
-            if cancel.is_cancelled() {
-                state.updated_at_ms = now_ms();
-                save_state(&work_dir, &state)?;
-                return Err(EngineError::Canceled);
-            }
-            let page = retry_rpc(engine, None, cancel, || {
-                engine.backend().get_backup_page(&opts.peer, query)
-            })
-            .await?;
+        let mut message_writer = open_append(&messages_path(&work_dir))?;
+        let mut media_writer = open_append(&media_index_path(&work_dir))?;
 
-            let mut message_lines = String::new();
-            let mut media_lines = String::new();
-            let mut reached_start = false;
-
-            for message in page.messages {
-                if opts.start.is_some_and(|start| message.date < start) {
-                    reached_start = true;
-                    break;
-                }
-                if opts.end.is_some_and(|end| message.date > end) {
-                    continue;
-                }
-                if !seen_messages.insert(message.id) {
-                    continue;
-                }
-                if let Some(download) = message.download.clone()
-                    && seen_media.insert(message.id)
-                {
-                    let kind = message
-                        .media
-                        .as_ref()
-                        .map(|m| m.kind.as_str())
-                        .unwrap_or("file");
-                    let entry = build_media_entry(message.id, kind, &download)?;
-                    media_lines.push_str(
-                        &serde_json::to_string(&entry).map_err(|e| {
-                            EngineError::Io(format!("序列化媒体索引失败: {e}"))
-                        })?,
-                    );
-                    media_lines.push('\n');
-                    state.media_total += 1;
-                }
-                message_lines.push_str(
-                    &serde_json::to_string(&message)
-                        .map_err(|e| EngineError::Io(format!("序列化备份消息失败: {e}")))?,
-                );
-                message_lines.push('\n');
-                state.messages += 1;
-            }
-            for sender in page.senders {
-                state.senders.entry(sender.key.clone()).or_insert(sender);
-            }
-            append_block(&messages_path(&work_dir), &message_lines)?;
-            append_block(&media_index_path(&work_dir), &media_lines)?;
-
-            if page.raw_last_id <= 0 || reached_start {
-                state.scan_done = true;
-            } else {
-                let next_id = page.raw_last_id;
-                if next_id <= 0 || (query.offset_id != 0 && next_id >= query.offset_id) {
-                    return Err(EngineError::Protocol(
-                        "备份历史分页游标没有前进".to_string(),
-                    ));
-                }
-                query.offset_id = next_id;
-                query.offset_date = 0;
-                state.cursor_offset_id = next_id;
-                state.cursor_offset_date = 0;
-            }
+        if state.scan_ranges.is_empty() && state.cursor_offset_id > 0 {
+            // Upgrade a v1.1.0 checkpoint (single descending cursor) to range workers.
+            state.scan_ranges = split_scan_ranges(state.cursor_offset_id);
+            state.cursor_offset_date = 0;
             state.updated_at_ms = now_ms();
             save_state(&work_dir, &state)?;
+        } else if state.scan_ranges.is_empty() {
+            // Fresh export: fetch the newest page once to learn the ID ceiling, then split
+            // the remaining IDs below it into disjoint ranges scanned in parallel.
+            let query = HistoryQuery {
+                offset_id: 0,
+                offset_date: state.cursor_offset_date,
+                add_offset: 0,
+                limit: 100,
+                min_id: 0,
+                takeout_id: None,
+            };
+            let page = retry_rpc(engine, None, cancel, || {
+                engine.backend().get_backup_page(&opts.peer, query.clone())
+            })
+            .await?;
+            let (message_lines, media_lines, reached_start) = ingest_page(
+                &mut state,
+                &mut seen_messages,
+                &mut seen_media,
+                opts.start,
+                opts.end,
+                page.messages,
+                page.senders,
+            )?;
+            message_writer
+                .write_all(message_lines.as_bytes())
+                .map_err(|e| EngineError::Io(format!("写入消息日志失败: {e}")))?;
+            media_writer
+                .write_all(media_lines.as_bytes())
+                .map_err(|e| EngineError::Io(format!("写入媒体索引失败: {e}")))?;
+            if page.raw_last_id <= 0 || reached_start {
+                state.scan_done = true;
+                state.scan_ranges.clear();
+            } else {
+                state.cursor_offset_id = page.raw_last_id;
+                state.cursor_offset_date = 0;
+                state.scan_ranges = split_scan_ranges(page.raw_last_id);
+            }
+            flush_export_logs(&mut message_writer, &mut media_writer, &work_dir, &mut state)?;
             progress(ChatBackupProgress {
                 phase: PHASE_SCANNING.to_string(),
                 messages: state.messages,
                 media_total: state.media_total,
                 ..Default::default()
             });
-            if state.scan_done {
-                break;
+        }
+
+        if !state.scan_done {
+            scan_ranges(
+                engine,
+                &opts,
+                &work_dir,
+                &mut state,
+                &mut seen_messages,
+                &mut seen_media,
+                &mut message_writer,
+                &mut media_writer,
+                cancel,
+                progress,
+            )
+            .await?;
+            if state.scan_ranges.iter().all(|range| range.done) {
+                state.scan_done = true;
+            } else {
+                return Err(EngineError::Protocol("备份历史扫描未完成".to_string()));
             }
+            state.updated_at_ms = now_ms();
+            save_state(&work_dir, &state)?;
         }
     }
 
@@ -586,143 +1338,18 @@ pub async fn run_chat_backup(
             media_total,
             ..Default::default()
         });
-
-        let mut done = 0usize;
-        let mut failed = 0usize;
-        let mut skipped = 0usize;
-
-        for entry in unique_entries.values() {
-            if cancel.is_cancelled() {
-                state.updated_at_ms = now_ms();
-                save_state(&work_dir, &state)?;
-                return Err(EngineError::Canceled);
-            }
-            let dest = opts.output_dir.join(&entry.relative_path);
-            if let Some(status) = statuses.get(&entry.message_id) {
-                if status.status == "done" && file_matches(&dest, entry.media.size) {
-                    done += 1;
-                    continue;
-                }
-                if status.status == "skipped" {
-                    skipped += 1;
-                    continue;
-                }
-            }
-            if file_matches(&dest, entry.media.size) {
-                append_media_status(
-                    &work_dir,
-                    &mut statuses,
-                    MediaStatus {
-                        message_id: entry.message_id,
-                        status: "done".to_string(),
-                        path: Some(entry.relative_path.clone()),
-                        bytes: fs::metadata(&dest).ok().map(|m| m.len()),
-                        error: None,
-                    },
-                )?;
-                done += 1;
-                continue;
-            }
-            if opts
-                .max_media_bytes
-                .is_some_and(|limit| entry.media.size.is_some_and(|size| size > limit))
-            {
-                append_media_status(
-                    &work_dir,
-                    &mut statuses,
-                    MediaStatus {
-                        message_id: entry.message_id,
-                        status: "skipped".to_string(),
-                        path: None,
-                        bytes: None,
-                        error: Some("超过单文件大小上限".to_string()),
-                    },
-                )?;
-                skipped += 1;
-                progress(ChatBackupProgress {
-                    phase: PHASE_MEDIA.to_string(),
-                    messages: state.messages,
-                    media_total,
-                    media_done: done,
-                    media_failed: failed,
-                    media_skipped: skipped,
-                    current: Some(entry.file_name.clone()),
-                });
-                continue;
-            }
-
-            let base_dir = dest
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| opts.output_dir.clone());
-            let file_name = dest
-                .file_name()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&entry.file_name));
-            let overwrite = dest.exists();
-            let request = KernelDownloadRequest {
-                task_id: None,
-                namespace: engine.config().app.namespace.clone(),
-                media: MediaDescriptor {
-                    file_name: Some(entry.file_name.clone()),
-                    mime_type: entry.media.mime_type.clone(),
-                    size: entry.media.size,
-                    location: entry.media.location.clone(),
-                    origin: entry.media.origin.clone(),
-                },
-                base_dir,
-                relative_path: file_name,
-                create_base_dir: true,
-                overwrite,
-                restart: false,
-                pause_on_cancel: true,
-                takeout: None,
-            };
-            match engine.run_download(request, cancel.clone()).await {
-                Ok(result) => {
-                    append_media_status(
-                        &work_dir,
-                        &mut statuses,
-                        MediaStatus {
-                            message_id: entry.message_id,
-                            status: "done".to_string(),
-                            path: Some(entry.relative_path.clone()),
-                            bytes: Some(result.total_bytes),
-                            error: None,
-                        },
-                    )?;
-                    done += 1;
-                }
-                Err(err) if err.is_canceled() => {
-                    state.updated_at_ms = now_ms();
-                    save_state(&work_dir, &state)?;
-                    return Err(EngineError::Canceled);
-                }
-                Err(err) => {
-                    append_media_status(
-                        &work_dir,
-                        &mut statuses,
-                        MediaStatus {
-                            message_id: entry.message_id,
-                            status: "failed".to_string(),
-                            path: None,
-                            bytes: None,
-                            error: Some(err.to_string()),
-                        },
-                    )?;
-                    failed += 1;
-                }
-            }
-            progress(ChatBackupProgress {
-                phase: PHASE_MEDIA.to_string(),
-                messages: state.messages,
-                media_total,
-                media_done: done,
-                media_failed: failed,
-                media_skipped: skipped,
-                current: Some(entry.file_name.clone()),
-            });
-        }
+        download_media_parallel(
+            engine,
+            &opts,
+            &namespace,
+            &work_dir,
+            &unique_entries,
+            &mut statuses,
+            &mut state,
+            cancel,
+            progress,
+        )
+        .await?;
     }
 
     // ---------------- Phase 3: render JSON / HTML ----------------

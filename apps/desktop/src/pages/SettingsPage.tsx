@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { IconRefresh } from "../components/Icons";
+import {
+  ACCENTS,
+  PRESETS,
+  accentById,
+  findPreset,
+  getAppearance,
+  setAppearance,
+  subscribeAppearance,
+  type AppearanceState,
+  type ThemeMode,
+} from "../lib/appearance";
 import {
   api,
   errorText,
@@ -15,6 +26,12 @@ interface SettingsPageProps {
 }
 
 type ProxyMode = "auto" | "direct" | "manual";
+
+const THEME_MODES: { id: ThemeMode; label: string }[] = [
+  { id: "dark", label: "深色" },
+  { id: "light", label: "浅色" },
+  { id: "system", label: "跟随系统" },
+];
 
 const MODES: { id: ProxyMode; label: string; desc: string }[] = [
   { id: "auto", label: "跟随环境", desc: "读取启动时的 TDLN_PROXY；未设置则直连" },
@@ -45,6 +62,14 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
   const [adaptive, setAdaptive] = useState(true);
   const [tuningSaving, setTuningSaving] = useState(false);
   const [tuningError, setTuningError] = useState<string | null>(null);
+
+  const [appearance, setAppearanceState] = useState<AppearanceState>(() => getAppearance());
+  useEffect(() => subscribeAppearance(setAppearanceState), []);
+  const activePreset = findPreset(appearance);
+  const activeAccent = accentById(appearance.accent);
+  const changeAppearance = (next: AppearanceState) => {
+    setAppearance(next);
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -156,6 +181,95 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
           </button>
         </div>
       </div>
+
+      <section className="card panel">
+        <header className="panel-head">
+          <div>
+            <h3>外观</h3>
+            <p className="field-help">
+              官方预设一键切换深色 / 浅色与主题色；也可以单独挑选明暗模式和强调色，设置立即生效并保存在本机。
+            </p>
+          </div>
+          <span className="appearance-current">
+            {activePreset ? `预设 · ${activePreset.name}` : `自定义 · ${activeAccent.name}`}
+          </span>
+        </header>
+
+        <div className="preset-grid" role="radiogroup" aria-label="官方外观预设">
+          {PRESETS.map((preset) => {
+            const accent = accentById(preset.accent);
+            const active = appearance.mode === preset.mode && appearance.accent === preset.accent;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`preset-card${active ? " active" : ""}`}
+                style={{ "--pa": accent.a, "--pb": accent.b } as CSSProperties}
+                onClick={() => changeAppearance({ mode: preset.mode, accent: preset.accent })}
+                title={`${preset.name}（${preset.desc}）`}
+              >
+                <span className={`preset-preview ${preset.mode}`} aria-hidden="true">
+                  <span className="pp-side">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span className="pp-main">
+                    <b className="pp-title" />
+                    <span className="pp-card" />
+                    <span className="pp-card" />
+                    <em className="pp-btn" />
+                  </span>
+                </span>
+                <span className="preset-meta">
+                  <strong>{preset.name}</strong>
+                  <small>{preset.desc}</small>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="appearance-row">
+          <div className="appearance-control">
+            <span className="field-label">明暗模式</span>
+            <div className="seg" role="radiogroup" aria-label="明暗模式">
+              {THEME_MODES.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={appearance.mode === item.id}
+                  className={`seg-item${appearance.mode === item.id ? " active" : ""}`}
+                  onClick={() => changeAppearance({ ...appearance, mode: item.id })}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="appearance-control">
+            <span className="field-label">主题色（{activeAccent.name}）</span>
+            <div className="accent-row" role="radiogroup" aria-label="主题色">
+              {ACCENTS.map((accent) => (
+                <button
+                  key={accent.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={appearance.accent === accent.id}
+                  aria-label={accent.name}
+                  title={accent.name}
+                  className={`accent-dot${appearance.accent === accent.id ? " active" : ""}`}
+                  style={{ background: `linear-gradient(135deg, ${accent.a}, ${accent.b})` }}
+                  onClick={() => changeAppearance({ ...appearance, accent: accent.id })}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
 
       <section className="card panel">
         <header className="panel-head">

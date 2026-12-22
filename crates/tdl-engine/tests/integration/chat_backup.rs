@@ -340,3 +340,50 @@ async fn chat_backup_json_only_and_media_metadata_mode() {
     assert_eq!(doc["stats"]["media_downloaded"], 0);
     engine.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn chat_backup_parallel_scan_covers_large_history_with_start_bound() {
+    const BASE: i32 = 1_700_000_000;
+    const FIRST_ID: i32 = 1000;
+    const LAST_ID: i32 = 1619;
+    const START_ID: i32 = 1100;
+
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    for id in FIRST_ID..=LAST_ID {
+        cluster
+            .seed_message_rich(
+                MockMessageSpec::new(CHANNEL_ID, id, format!("msg {id}")),
+                MockMessageExtras {
+                    date: Some(BASE + id),
+                    from_id: Some(1001),
+                    has_media: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    let (tmp, engine, _backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let out_dir = tmp.path().join("parallel-scan");
+    let mut opts = options(&out_dir, Some(BASE + START_ID), None);
+    opts.download_media = false;
+    opts.export_html = false;
+    let summary = run_chat_backup(&engine, opts, &engine.cancel_token(), &|_| {})
+        .await
+        .expect("parallel scan export");
+    let expected = (LAST_ID - START_ID + 1) as usize;
+    assert_eq!(summary.messages, expected);
+    assert_eq!(summary.media_total, 0);
+
+    let doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out_dir.join("data/export.json")).unwrap()).unwrap();
+    let messages = doc["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), expected);
+    let ids: Vec<i64> = messages
+        .iter()
+        .map(|message| message["id"].as_i64().unwrap())
+        .collect();
+    let expected_ids: Vec<i64> = (i64::from(START_ID)..=i64::from(LAST_ID)).collect();
+    assert_eq!(ids, expected_ids, "all messages present once, sorted ascending");
+    engine.shutdown().await.expect("shutdown");
+}

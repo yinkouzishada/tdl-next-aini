@@ -2,7 +2,7 @@
 
 基于方案 A：**Tauri 2 + 进程内嵌 `tdl-engine`**。上游 `tdl-next` v0.2.4 作为代码基底，桌面端作为第四个前端接入无头引擎。
 
-当前版本 **v1.1.0**（里程碑 M0–M4 全部完成；v1.0.1 修复 64 位 peer 精度；v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示；v1.1.0 新增单会话全量备份导出 HTML/JSON，支持时间范围、可选媒体下载与断点续传）。
+当前版本 **v1.2.0**（里程碑 M0–M4 全部完成；v1.0.1 修复 64 位 peer 精度；v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示；v1.1.0 新增单会话全量备份导出 HTML/JSON；v1.2.0 备份扫描/媒体并行提速、会话页独立滚动与可拖拽侧边栏、官方外观预设）。
 
 ## 目录
 
@@ -40,8 +40,8 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| 版本 | `1.1.0` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
-| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.1.0_x64-setup.exe` |
+| 版本 | `1.2.0` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
+| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.0_x64-setup.exe` |
 | 安装模式 | `currentUser` | 默认安装到 `%LOCALAPPDATA%\TDL Next`，**无需管理员权限**，注册表写在 HKCU |
 | 语言 | `SimpChinese`、`English` | 按系统语言自动选择，不弹语言选择框 |
 | 压缩 | `lzma` | 安装包体积最小 |
@@ -67,7 +67,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 ```powershell
 # 静默安装到默认目录（当前用户）
-& "TDL Next_1.1.0_x64-setup.exe" /S
+& "TDL Next_1.2.0_x64-setup.exe" /S
 # 静默卸载
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
@@ -205,6 +205,28 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 - 引擎离线测试：`cargo test -p tdl-engine --test integration chat_backup`（3 条：时间范围 + 媒体下载 + HTML 转义与链接 + 服务消息 + 发送者解析；扫描完成后取消→续传无重复且清理工作目录；JSON-only 且仅元数据模式）。
 - 真实窗口（CDP）：见 v1.1.0 交付记录（备份页布局、任务运行/完成、导出目录与 HTML 页面渲染）。
+
+## v1.2.0：备份导出提速 · 会话页独立滚动 · 可拖拽侧边栏 · 官方外观预设
+
+**备份导出提速（`crates/tdl-engine/src/services/chat_backup.rs`）**
+
+| 优化 | 做法 |
+|---|---|
+| 扫描并行 | 首页探测最新消息 ID 上限后，把剩余 ID 空间切成最多 6 个互不重叠区间（`[lo, hi)`，分页严格 `< offset_id`），6 个 worker 并发 `get_backup_page`（每页 100 条），协调器统一去重/计数/落盘；区间进度写入 `state.json.scan_ranges` 逐区间断点续传；旧 v1.1.0 单游标检查点在继续时自动升级为区间扫描；消息数 < 500 时保持单区间避免额外 RPC |
+| 扫描写入 | 64KB `BufWriter` 追加 `messages.jsonl` / `media_index.jsonl`；每 8 页或约 0.8s 才 `flush + sync_data + 保存 state.json`（原来每页 3 次 fsync）；崩溃时游标落后于日志，恢复依靠消息/媒体 ID 去重补齐 |
+| 媒体并发 | 4 个 worker 并发下载媒体文件（仍受引擎 `app.limit` 全局任务上限与每文件分块并发约束）；每个文件用 `namespace + 输出目录 + 消息 ID` 派生的确定性 `TransferId`，暂停/继续可复用 `.part` 续传；`media_status.jsonl` 每 16 条批量 flush |
+| 进度节流 | 扫描/媒体阶段进度事件约 120ms 最多推送一次，减少大批量小文件时的 IPC 压力 |
+
+**前端体验**
+
+- 会话页右栏独立滚动：`.page.chats-page` 撑满内容区，`.chats-layout` 弹性填充；媒体网格与「加载更早」放进 `.media-scroll` 独立纵向滚动容器（标题/刷新固定），外层 `.content` 不再整页滚动；≤980px 恢复上下堆叠。会话页最大宽度放宽到 1480px，媒体卡片最小宽度 230→200px，缩小侧边栏后右栏可由 2 列变 3 列。
+- 可拖拽侧边栏：侧栏与主区之间新增 `.sidebar-resizer` 把手，pointer 拖动调整 152–340px，双击复位 216px，聚焦后可用方向键微调；宽度保存到 `localStorage["tdln.sidebarWidth"]`；≤900px 自动折叠为 64px 图标栏。
+- 官方外观预设：设置页新增「外观」面板，提供 8 套预设（4 深 4 浅 × 主题色）：极光夜航、晨雾白昼、深海夜潜、海盐晴空、暮光紫霞、樱花奶霜、熔岩暗夜、林间晨露；可单独切换深色/浅色/跟随系统与 8 种强调色。`src/lib/appearance.ts` 管理状态（`localStorage["tdln.appearance.v1"]`）并写入 `<html data-theme data-accent>`，CSS 变量 `--brand-blue / --brand-orange / --brand-gradient / --info-surface` 驱动全局渐变高亮，硬编码品牌色已改为变量/`color-mix`。
+
+**验证**
+
+- 引擎离线测试：`cargo test -p tdl-engine --test integration chat_backup` 4 条通过（新增 620 条消息 + 起始时间截断的并行区间扫描完整性与无重复测试）；桌面 `cargo test --test m4_backup_flow` 通过。
+- 前端预览验证（构建产物 + mock Tauri IPC + 无头 Edge CDP）：会话页外层滚动溢出 0、右栏 `.media-scroll` 独立滚动（scrollTop 0→520，外层保持 0）；侧边栏拖拽 152–302px，窄侧边栏时媒体网格 2→3 列；8 个预设与 8 个强调色切换正常（深色/浅色/紫/橙/青主题截图核对）。
 
 ## 测试
 

@@ -255,7 +255,7 @@ export default function ChatsPage({ boot, onGoAccounts, onToast }: ChatsPageProp
   };
 
   return (
-    <div className="page">
+    <div className="page chats-page">
       <div className="page-head">
         <div>
           <h1>会话与媒体</h1>
@@ -389,63 +389,65 @@ export default function ChatsPage({ boot, onGoAccounts, onToast }: ChatsPageProp
                     </div>
                   ) : null}
 
-                  {mediaLoading ? (
-                    <div className="pane-empty">正在读取消息记录…</div>
-                  ) : media.length === 0 ? (
-                    <div className="pane-empty">
-                      <p>最近 {scanned} 条消息里没有媒体附件。</p>
-                      {hasMore ? (
-                        <button
-                          type="button"
-                          className="btn small"
-                          onClick={() => void loadMedia(selected, nextBefore ?? 0, true)}
-                        >
-                          加载更早的消息
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <>
-                      <div className="media-grid">
-                        {media.map((item) => (
-                          <article key={`${item.messageId}-${item.fileName}`} className={`media-card k-${item.kind}`}>
-                            <MediaThumb peer={selected.peer} item={item} />
-                            <div className="media-body">
-                              <strong title={item.fileName}>{item.fileName}</strong>
-                              <div className="media-meta">
-                                <span>{formatBytes(item.size)}</span>
-                                <span>#{item.messageId}</span>
-                                <span>{formatUnixDate(item.date)}</span>
-                              </div>
-                              {item.mimeType ? <div className="media-mime">{item.mimeType}</div> : null}
-                              {item.caption ? <div className="media-caption">{item.caption}</div> : null}
-                              <button
-                                type="button"
-                                className="btn primary small"
-                                onClick={() => void downloadMedia(item)}
-                                disabled={downloadBusy !== null}
-                              >
-                                <IconTransfers size={14} />
-                                {downloadBusy === item.messageId ? "请求中…" : "下载到默认目录"}
-                              </button>
-                            </div>
-                          </article>
-                        ))}
-                      </div>
-                      {hasMore ? (
-                        <div className="media-more">
+                  <div className="media-scroll">
+                    {mediaLoading ? (
+                      <div className="pane-empty">正在读取消息记录…</div>
+                    ) : media.length === 0 ? (
+                      <div className="pane-empty">
+                        <p>最近 {scanned} 条消息里没有媒体附件。</p>
+                        {hasMore ? (
                           <button
                             type="button"
-                            className="btn"
+                            className="btn small"
                             onClick={() => void loadMedia(selected, nextBefore ?? 0, true)}
-                            disabled={mediaMore}
                           >
-                            {mediaMore ? "加载中…" : "加载更早的消息"}
+                            加载更早的消息
                           </button>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <>
+                        <div className="media-grid">
+                          {media.map((item) => (
+                            <article key={`${item.messageId}-${item.fileName}`} className={`media-card k-${item.kind}`}>
+                              <MediaThumb peer={selected.peer} item={item} />
+                              <div className="media-body">
+                                <strong title={item.fileName}>{item.fileName}</strong>
+                                <div className="media-meta">
+                                  <span>{formatBytes(item.size)}</span>
+                                  <span>#{item.messageId}</span>
+                                  <span>{formatUnixDate(item.date)}</span>
+                                </div>
+                                {item.mimeType ? <div className="media-mime">{item.mimeType}</div> : null}
+                                {item.caption ? <div className="media-caption">{item.caption}</div> : null}
+                                <button
+                                  type="button"
+                                  className="btn primary small"
+                                  onClick={() => void downloadMedia(item)}
+                                  disabled={downloadBusy !== null}
+                                >
+                                  <IconTransfers size={14} />
+                                  {downloadBusy === item.messageId ? "请求中…" : "下载到默认目录"}
+                                </button>
+                              </div>
+                            </article>
+                          ))}
                         </div>
-                      ) : null}
-                    </>
-                  )}
+                        {hasMore ? (
+                          <div className="media-more">
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => void loadMedia(selected, nextBefore ?? 0, true)}
+                              disabled={mediaMore}
+                            >
+                              {mediaMore ? "加载中…" : "加载更早的消息"}
+                            </button>
+                          </div>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
                 </>
               )}
             </section>
