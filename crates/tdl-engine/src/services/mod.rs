@@ -5,6 +5,7 @@ pub(crate) mod account;
 pub(crate) mod auth;
 pub(crate) mod backup;
 pub(crate) mod chat;
+pub(crate) mod chat_backup;
 pub(crate) mod dl;
 pub(crate) mod doctor;
 mod file_identity;

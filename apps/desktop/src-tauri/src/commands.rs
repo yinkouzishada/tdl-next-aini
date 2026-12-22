@@ -3,11 +3,12 @@
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
-    ActionStartedDto, AuthStep, BootstrapInfo, ChatsPayload, DesktopState, DialogDto,
-    DownloadDefaultsDto, DownloadFinishedPayload, DownloadPreviewDto, DownloadRequest,
-    ForwardFinishedPayload, ForwardRequest, MediaPageDto, MediaStartedDto, NetworkSettingsDto,
-    PeerRefDto, PreparedDto, ResumeTransferDto, ServeInfoDto, ServeRequest, StartDownloadDto,
-    TdataInspectDto, TransferSettingsDto, TransfersPayload, UploadFinishedPayload, UploadRequest,
+    ActionStartedDto, AuthStep, BackupDefaultsDto, BackupJobRecord, BackupRequest, BootstrapInfo,
+    ChatsPayload, DesktopState, DialogDto, DownloadDefaultsDto, DownloadFinishedPayload,
+    DownloadPreviewDto, DownloadRequest, ForwardFinishedPayload, ForwardRequest, MediaPageDto,
+    MediaStartedDto, NetworkSettingsDto, PeerRefDto, PreparedDto, ResumeTransferDto, ServeInfoDto,
+    ServeRequest, StartDownloadDto, TdataInspectDto, TransferSettingsDto, TransfersPayload,
+    UploadFinishedPayload, UploadRequest,
 };
 
 fn emit_session_changed(app: &AppHandle) {
@@ -307,6 +308,50 @@ pub fn get_serve_info(state: State<'_, DesktopState>) -> Option<ServeInfoDto> {
     state.get_serve_info()
 }
 
+#[tauri::command]
+pub async fn get_backup_defaults(state: State<'_, DesktopState>) -> Result<BackupDefaultsDto, String> {
+    state.backup_defaults().await
+}
+
+#[tauri::command]
+pub fn list_backup_jobs(state: State<'_, DesktopState>) -> Vec<BackupJobRecord> {
+    state.list_backup_jobs()
+}
+
+#[tauri::command]
+pub async fn start_backup_export(
+    state: State<'_, DesktopState>,
+    req: BackupRequest,
+) -> Result<BackupJobRecord, String> {
+    state.start_backup_export(req).await
+}
+
+#[tauri::command]
+pub fn pause_backup_job(
+    state: State<'_, DesktopState>,
+    job_id: String,
+) -> Result<BackupJobRecord, String> {
+    state.pause_backup_job(job_id)
+}
+
+#[tauri::command]
+pub async fn resume_backup_job(
+    state: State<'_, DesktopState>,
+    job_id: String,
+) -> Result<BackupJobRecord, String> {
+    state.resume_backup_job(job_id).await
+}
+
+#[tauri::command]
+pub fn remove_backup_job(state: State<'_, DesktopState>, job_id: String) -> Result<(), String> {
+    state.remove_backup_job(job_id)
+}
+
+#[tauri::command]
+pub fn open_backup_dir(state: State<'_, DesktopState>, job_id: String) -> Result<(), String> {
+    state.open_backup_dir(job_id)
+}
+
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         get_bootstrap,
@@ -345,5 +390,12 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         start_serve,
         stop_serve,
         get_serve_info,
+        get_backup_defaults,
+        list_backup_jobs,
+        start_backup_export,
+        pause_backup_job,
+        resume_backup_job,
+        remove_backup_job,
+        open_backup_dir,
     ]
 }

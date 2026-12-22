@@ -133,3 +133,11 @@ export const IconSearch = (p: IconProps) => (
     <path d="m20 20-4.2-4.2" />
   </svg>
 );
+
+export const IconBackup = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M4 7.5 12 4l8 3.5v9L12 20l-8-3.5z" />
+    <path d="M4 7.5 12 11l8-3.5" />
+    <path d="M12 11v9" />
+  </svg>
+);

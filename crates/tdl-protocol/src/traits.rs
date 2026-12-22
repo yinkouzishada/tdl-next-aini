@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 
 use crate::auth::{AuthOutcome, CodeToken, PasswordChallenge, QrLoginStep};
+use crate::backup::BackupPage;
 use crate::error::ProtocolError;
 use crate::links::LinkTarget;
 use crate::proxy::ProxyConfig;
@@ -61,6 +62,21 @@ pub trait ChatBackend: Send + Sync {
         msg_id: i32,
         query: HistoryQuery,
     ) -> Result<Vec<MessageSummary>, ProtocolError>;
+
+    /// Fetches one rich backup-export page (`messages.getHistory`) including sender
+    /// directory, service messages, forwards and extended media metadata.
+    ///
+    /// Backends without backup support return an error; the Grammers backend implements it.
+    async fn get_backup_page(
+        &self,
+        peer: &PeerRefData,
+        query: HistoryQuery,
+    ) -> Result<BackupPage, ProtocolError> {
+        let _ = (peer, query);
+        Err(ProtocolError::InvalidInput(
+            "backup export is not supported by this backend".to_string(),
+        ))
+    }
 
     /// Resolves the linked discussion chat for a broadcast channel, if any.
     async fn get_linked_chat(

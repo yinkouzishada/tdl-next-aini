@@ -69,6 +69,57 @@ export interface DialogDto {
   noforwards: boolean;
 }
 
+export interface BackupDefaults {
+  namespace: string;
+  defaultDir: string;
+  version: string;
+  signedIn: boolean;
+}
+
+export type BackupJobState = "running" | "paused" | "completed" | "failed";
+
+export interface BackupJob {
+  id: string;
+  namespace: string;
+  peer: PeerRef;
+  chatTitle: string;
+  chatUsername: string | null;
+  chatType: string;
+  start: number | null;
+  end: number | null;
+  exportHtml: boolean;
+  exportJson: boolean;
+  downloadMedia: boolean;
+  outputDir: string;
+  state: BackupJobState;
+  phase: "scanning" | "media" | "rendering" | "completed" | string;
+  messages: number;
+  mediaTotal: number;
+  mediaDone: number;
+  mediaFailed: number;
+  mediaSkipped: number;
+  current: string | null;
+  error: string | null;
+  htmlEntry: string | null;
+  jsonPath: string | null;
+  failedMedia: string[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface BackupRequest {
+  peer: PeerRef;
+  chatTitle?: string;
+  chatUsername?: string | null;
+  chatType?: string;
+  start?: number | null;
+  end?: number | null;
+  exportHtml: boolean;
+  exportJson: boolean;
+  downloadMedia: boolean;
+  outputDir?: string | null;
+}
+
 export interface MediaItem {
   messageId: number;
   date: number;
@@ -367,6 +418,13 @@ export const api = {
     invoke<TransferSettings>("set_transfer_settings", req),
   getMediaThumbnail: (peer: PeerRef, messageId: number) =>
     invoke<string | null>("get_media_thumbnail", { peer, messageId }),
+  backupDefaults: () => invoke<BackupDefaults>("get_backup_defaults"),
+  listBackupJobs: () => invoke<BackupJob[]>("list_backup_jobs"),
+  startBackupExport: (req: BackupRequest) => invoke<BackupJob>("start_backup_export", { req }),
+  pauseBackupJob: (jobId: string) => invoke<BackupJob>("pause_backup_job", { jobId }),
+  resumeBackupJob: (jobId: string) => invoke<BackupJob>("resume_backup_job", { jobId }),
+  removeBackupJob: (jobId: string) => invoke<void>("remove_backup_job", { jobId }),
+  openBackupDir: (jobId: string) => invoke<void>("open_backup_dir", { jobId }),
 };
 
 export function errorText(error: unknown): string {

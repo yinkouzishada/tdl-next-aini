@@ -2,7 +2,7 @@
 
 基于方案 A：**Tauri 2 + 进程内嵌 `tdl-engine`**。上游 `tdl-next` v0.2.4 作为代码基底，桌面端作为第四个前端接入无头引擎。
 
-当前版本 **v1.0.2**（里程碑 M0–M4 全部完成；v1.0.1 为 64 位 peer 精度修复，v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示）。
+当前版本 **v1.1.0**（里程碑 M0–M4 全部完成；v1.0.1 修复 64 位 peer 精度；v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示；v1.1.0 新增单会话全量备份导出 HTML/JSON，支持时间范围、可选媒体下载与断点续传）。
 
 ## 目录
 
@@ -19,7 +19,7 @@ apps/desktop/
 ├─ src/                     Vite + React 19 + TypeScript 前端
 │  ├─ App.tsx               侧栏壳与页面切换（页面常驻挂载）
 │  ├─ components/           Onboarding / LoginWizard / ServePanel / Modal / Icons
-│  ├─ pages/                Accounts / Chats / Download / Transfers / Send / Settings
+│  ├─ pages/                Accounts / Chats / Download / Transfers / Send / Backups / Settings
 │  ├─ lib/                  api.ts（invoke 封装与 DTO）/ format.ts
 │  └─ styles.css            设计令牌（亮/暗两套 CSS 变量）与组件样式
 └─ scripts/gen_icons.py     图标生成脚本（纯标准库）
@@ -40,8 +40,8 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| 版本 | `1.0.2` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
-| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.0.2_x64-setup.exe` |
+| 版本 | `1.1.0` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
+| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.1.0_x64-setup.exe` |
 | 安装模式 | `currentUser` | 默认安装到 `%LOCALAPPDATA%\TDL Next`，**无需管理员权限**，注册表写在 HKCU |
 | 语言 | `SimpChinese`、`English` | 按系统语言自动选择，不弹语言选择框 |
 | 压缩 | `lzma` | 安装包体积最小 |
@@ -67,7 +67,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 ```powershell
 # 静默安装到默认目录（当前用户）
-& "TDL Next_1.0.2_x64-setup.exe" /S
+& "TDL Next_1.1.0_x64-setup.exe" /S
 # 静默卸载
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
@@ -76,7 +76,8 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 | 路径 | 内容 |
 |---|---|
-| `%USERPROFILE%\.tdl-next\`（可用 `TDLN_DATA_DIR` 覆盖） | `tdln.sqlite`（队列/历史/分页进度）、密钥库、代理配置 `desktop.json` |
+| `%USERPROFILE%\.tdl-next\`（可用 `TDLN_DATA_DIR` 覆盖） | `tdln.sqlite`（队列/历史/分页进度）、密钥库、代理与调优配置 `desktop.json`、备份任务记录 `backups.json` |
+| `%USERPROFILE%\Downloads\TDL Next Export\`（可用 `TDLN_EXPORT_DIR` 或界面覆盖） | 备份导出默认根目录，每次导出生成 `<会话名>_<时间戳>/` |
 | `%LOCALAPPDATA%\local.tdlnext.desktop\EBWebView\` | WebView2 配置、缓存与界面 localStorage（含新手引导已读标记） |
 | 默认下载目录 | `%USERPROFILE%\Downloads\TDL Next`（可用 `TDLN_DOWNLOAD_DIR` 覆盖） |
 
@@ -177,6 +178,34 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 前端：「会话与媒体」页改为左右分栏（会话搜索/类型筛选 + 媒体卡片网格，含图片/视频/音频/文件图标、大小、消息 ID、时间、MIME、说明，一键下载到默认目录、加载更早消息）；新增「发送」页（上传文件 / 转发消息两 Tab，含结果与预览表格）；「下载」页顶部新增「本地推流播放」面板（地址/令牌/媒体 URL/`mpv --http-header-fields` 命令一键复制，运行状态与停止）。
 
+## v1.1.0：单会话全量备份导出（HTML + JSON，可断点续传）
+
+设计目标：导出内容尽量接近 Telegram Desktop 的「导出聊天记录」——不只是媒体文件清单，而是包含文本、格式实体、回复、转发来源、发送者目录、服务消息、扩展媒体元数据与可选原文件下载。**一期只支持单会话**；后端选项与任务结构已按可扩展方式设计，后续批量/全账号自动化可在其上叠加（不改变 JSON/HTML 产物格式）。
+
+**协议与引擎**
+
+| 层 | 内容 |
+|---|---|
+| `tdl-protocol` | `ChatBackend::get_backup_page(peer, query)`（默认后端不支持，`GrammersBackend` 实现）；`backup.rs` 新增 `BackupPage / BackupMessage / BackupSender / BackupMedia / BackupForward / BackupPoll*`。提取发送者目录（用户/机器人/群组/超级群/频道）、服务消息（`MessageAction` 常见类型映射为中文描述）、转发头、格式实体、回复/相册字段、网页预览/位置/联系人/地点/投票/骰子等扩展媒体，以及 Photo/Document 的原始 `MediaSummary`（用于后续下载）。文档媒体按 `DocumentAttribute` 或 MIME 归类为 photo/video/round_video/gif/sticker/voice/audio/file。 |
+| `tdl-engine` | `services/chat_backup.rs` + `chat_backup/render.rs`：`run_chat_backup(engine, ChatBackupOptions, cancel, progress)`。三阶段管线：**扫描**（每页 100 条，按起止 Unix 秒闭区间过滤；每页落盘后保存游标）→ **媒体下载**（按媒体索引逐文件调用 `run_download`，复用分块 `.part` 与位图续传）→ **渲染**（从日志重建去重排序后的消息，生成 `data/export.json`、`data/manifest.json`、`index.html`、`page_XXXX.html`、`assets/style.css`）。 |
+| 断点续传 | 工作目录 `<输出目录>/.tdln-export/`：`state.json` 记录游标、范围、选项、发送者目录与计数；`messages.jsonl`、`media_index.jsonl`、`media_status.jsonl` 追加写入并在每页 `fsync`。重启/继续时：按消息 ID 去重续扫，按媒体状态跳过已完成文件，缺失或大小不符重新下载；已完成渲染后清理内部目录。证据性校验：同目录重跑时必须账号/会话/起止时间/格式/媒体开关一致，否则拒绝并提示更换目录。暂停/取消返回 `EngineError::Canceled` 并保留检查点。 |
+| 产物结构 | `index.html`（封面、统计、分页入口、JSON 下载）、`page_XXXX.html`（每页 300 条，日期分隔、消息卡片、发送者/时间、转发、回复跳转、服务消息、安全转义的富文本实体、图片/视频/音频/文件/网页卡片/位置/联系人/投票/骰子渲染）、`assets/style.css`（离线样式，亮/暗随系统）、`data/export.json`（`schema: tdl-next.chat-backup`，64 位 ID 使用十进制字符串，媒体记录相对路径 `media/...`）、`data/manifest.json`、`media/{photos,videos,audio,stickers,files}/`。 |
+
+**桌面端命令与界面**
+
+| 命令 / 事件 | 说明 |
+|---|---|
+| `get_backup_defaults` | 默认根目录（`TDLN_EXPORT_DIR` 或 `Downloads\TDL Next Export`）、当前命名空间、是否已登录 |
+| `start_backup_export(req)` | 参数：`peer`、`chatTitle/chatUsername/chatType`、`start/end`（Unix 秒，可空）、`exportHtml/exportJson`、`downloadMedia`、可选 `outputDir`。校验格式/时间范围，生成 `<根目录>/<会话名>_<UTC 时间戳>/` 唯一目录并写任务记录，后台运行 |
+| `list_backup_jobs` / `pause_backup_job` / `resume_backup_job` / `remove_backup_job` / `open_backup_dir` | 任务记录持久化在 `<data_dir>/backups.json`；应用重启时把遗留 `running` 降级为 `paused` 以便续传；移除记录不删除导出文件；`open_backup_dir` 调用系统文件管理器 |
+| `backup://progress` / `backup://finished` | 进度（阶段、消息数、媒体 done/total/failed/skipped、当前文件）与终态（completed/paused/failed，含 HTML/JSON 路径与失败媒体列表）事件 |
+| 前端「备份」页 | 会话筛选下拉、起止时间（`datetime-local`，留空不限）、HTML/JSON 多选、媒体原文件开关（含体积/时间提示）、可选输出目录；任务卡片展示状态徽标、阶段进度条（扫描/渲染为流动条，媒体为完成比例）、消息与媒体统计、当前文件、失败媒体明细、打开目录/暂停/继续/移除。 |
+
+**验证**
+
+- 引擎离线测试：`cargo test -p tdl-engine --test integration chat_backup`（3 条：时间范围 + 媒体下载 + HTML 转义与链接 + 服务消息 + 发送者解析；扫描完成后取消→续传无重复且清理工作目录；JSON-only 且仅元数据模式）。
+- 真实窗口（CDP）：见 v1.1.0 交付记录（备份页布局、任务运行/完成、导出目录与 HTML 页面渲染）。
+
 ## 测试
 
 ```bash
@@ -187,6 +216,10 @@ cargo test --test m2_queue_proxy    # 离线 E2E：完成后历史入库/队列�
 cargo test --test m3_flow           # 离线 E2E：会话/媒体分页→聊天下载字节校验→上传→转发 dry-run+实发→推流起停
 ```
 
+```bash
+cd ..\.. && cargo test -p tdl-engine --test integration chat_backup   # 备份导出：范围过滤、媒体下载、HTML 转义、取消→续传、JSON-only/仅元数据
+```
+
 测试通过 `TDLN_DATA_DIR`、`TDLN_MTPROTO_ENDPOINT`、`TDLN_TEST_DC_PUBKEY` 指向仓库自带的 `MockTelegramCluster`，不访问真实网络。
 
 ## 已知限制与说明
@@ -195,6 +228,7 @@ cargo test --test m3_flow           # 离线 E2E：会话/媒体分页→聊天�
 - **并发参数**：设置页的「传输调优」可修改 `threads/limit/pool` 与自适应开关并持久化；初始值仍可由 `TDLN_*` 环境变量提供。
 - **代理优先级**：`desktop.json` 中保存的「手动代理 / 直连」优先于启动环境变量；切回「跟随环境」后读取 `TDLN_PROXY`。
 - **真实账号验证**：离线 E2E 覆盖了登录、会话、下载、队列、上传、转发、推流的数据链路；真实 Telegram 账号的扫码登录与限速（FloodWait / FloodPremiumWait）仍取决于本机网络与账号状态。
+- **备份导出**：一期仅支持单会话（批量/全账号导出留作后续自动化钩子）；导出完成后媒体失败项不会自动重试（失败列表保留在任务记录中）；HTML 的日期分隔按 UTC 分组，消息时间会按本机时区显示；被删除的消息、编辑历史、端到端加密私聊内容官方 API 不提供，任何第三方工具都无法导出。
 - **许可**：AGPL-3.0-only，与上游一致；对外分发衍生作品须开源。
 
 ## 约束

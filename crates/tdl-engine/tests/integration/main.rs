@@ -3,6 +3,7 @@ mod account_backup_doctor;
 mod account_update;
 mod adversarial_mock;
 mod cdn_hash_regressions;
+mod chat_backup;
 mod chunk_fault_regressions;
 mod common;
 mod flood_wait_attribution;
