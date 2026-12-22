@@ -957,6 +957,7 @@ async fn run_media_worker(
                     restart: false,
                     pause_on_cancel: true,
                     takeout: None,
+                    exempt_task_limit: true,
                 };
                 match engine.run_download(request, cancel.clone()).await {
                     Ok(result) => {

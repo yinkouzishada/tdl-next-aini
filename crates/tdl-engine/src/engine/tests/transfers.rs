@@ -25,6 +25,7 @@ fn download_req(
         restart: false,
         pause_on_cancel: false,
         takeout: None,
+        exempt_task_limit: false,
     }
 }
 

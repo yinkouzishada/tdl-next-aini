@@ -57,6 +57,9 @@ pub struct KernelDownloadRequest {
     pub restart: bool,
     pub pause_on_cancel: bool,
     pub takeout: Option<Arc<TakeoutLease>>,
+    /// Internal background work (backup media) uses only the `appConfig` queue gate instead
+    /// of the user-facing global task limit.
+    pub exempt_task_limit: bool,
 }
 
 /// Result returned on successful download completion.
@@ -198,6 +201,7 @@ pub(super) struct ClaimRequest<'a> {
     pub known_total: Option<u64>,
     pub destination: Option<PathBuf>,
     pub pause_on_cancel: bool,
+    pub exempt_task_limit: bool,
 }
 
 impl TransferKernel {
@@ -238,10 +242,15 @@ impl TransferKernel {
             claim.namespace,
             claim.restart,
         )?;
-        let slot = self
-            .pool
-            .acquire_task_slot(claim.known_total, cancel)
-            .await?;
+        let slot = if claim.exempt_task_limit {
+            self.pool
+                .acquire_queue_slot_only(claim.known_total, cancel)
+                .await?
+        } else {
+            self.pool
+                .acquire_task_slot(claim.known_total, cancel)
+                .await?
+        };
         if cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }

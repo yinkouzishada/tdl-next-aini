@@ -435,6 +435,7 @@ async fn stream_flood_wait_preserves_refreshed_media_and_switch_preserves_attemp
                     restart: false,
                     pause_on_cancel: false,
                     takeout: None,
+                    exempt_task_limit: false,
                 },
                 engine.cancel_token(),
             )
@@ -507,6 +508,7 @@ async fn stream_flood_wait_preserves_refreshed_media_and_switch_preserves_attemp
                     restart: false,
                     pause_on_cancel: false,
                     takeout: None,
+                    exempt_task_limit: false,
                 },
                 engine.cancel_token(),
             )

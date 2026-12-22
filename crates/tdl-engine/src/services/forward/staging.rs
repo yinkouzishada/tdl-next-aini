@@ -192,6 +192,7 @@ async fn stage_and_upload_item(
                     restart: false,
                     pause_on_cancel: false,
                     takeout: None,
+                    exempt_task_limit: false,
                 },
                 cancel.child_token(),
             )

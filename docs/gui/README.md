@@ -214,7 +214,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 |---|---|
 | 扫描并行 | 首页探测最新消息 ID 上限后，把剩余 ID 空间切成最多 6 个互不重叠区间（`[lo, hi)`，分页严格 `< offset_id`），6 个 worker 并发 `get_backup_page`（每页 100 条），协调器统一去重/计数/落盘；区间进度写入 `state.json.scan_ranges` 逐区间断点续传；旧 v1.1.0 单游标检查点在继续时自动升级为区间扫描；消息数 < 500 时保持单区间避免额外 RPC |
 | 扫描写入 | 64KB `BufWriter` 追加 `messages.jsonl` / `media_index.jsonl`；每 8 页或约 0.8s 才 `flush + sync_data + 保存 state.json`（原来每页 3 次 fsync）；崩溃时游标落后于日志，恢复依靠消息/媒体 ID 去重补齐 |
-| 媒体并发 | 4 个 worker 并发下载媒体文件（仍受引擎 `app.limit` 全局任务上限与每文件分块并发约束）；每个文件用 `namespace + 输出目录 + 消息 ID` 派生的确定性 `TransferId`，暂停/继续可复用 `.part` 续传；`media_status.jsonl` 每 16 条批量 flush |
+| 媒体并发 | 4 个 worker 并发下载媒体文件；下载请求新增 `exempt_task_limit`，只占用 Telegram `appConfig` 的小/大文件队列名额（默认小文件 5、大文件 2），不占用设置页的「同时传输任务（limit）」全局名额，也不挤占用户的普通下载；每个文件用 `namespace + 输出目录 + 消息 ID` 派生的确定性 `TransferId`，暂停/继续可复用 `.part` 续传；`media_status.jsonl` 每 16 条批量 flush |
 | 进度节流 | 扫描/媒体阶段进度事件约 120ms 最多推送一次，减少大批量小文件时的 IPC 压力 |
 
 **前端体验**
@@ -225,7 +225,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 **验证**
 
-- 引擎离线测试：`cargo test -p tdl-engine --test integration chat_backup` 4 条通过（新增 620 条消息 + 起始时间截断的并行区间扫描完整性与无重复测试）；桌面 `cargo test --test m4_backup_flow` 通过。
+- 引擎离线测试：`cargo test -p tdl-engine --test integration chat_backup` 4 条通过（新增 620 条消息 + 起始时间截断的并行区间扫描完整性与无重复测试）；`pool::tests::queue_only_slot_ignores_global_task_limit` 通过；桌面 `cargo test --test m4_backup_flow` 通过。
 - 前端预览验证（构建产物 + mock Tauri IPC + 无头 Edge CDP）：会话页外层滚动溢出 0、右栏 `.media-scroll` 独立滚动（scrollTop 0→520，外层保持 0）；侧边栏拖拽 152–302px，窄侧边栏时媒体网格 2→3 列；8 个预设与 8 个强调色切换正常（深色/浅色/紫/橙/青主题截图核对）。
 
 ## 测试

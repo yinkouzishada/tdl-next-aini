@@ -118,7 +118,7 @@ impl Drop for DynamicGatePermit {
 /// `appConfig` queue slot (`small_queue` vs `large_queue`).
 #[derive(Debug)]
 pub struct TaskSlotPermit {
-    _global: OwnedSemaphorePermit,
+    _global: Option<OwnedSemaphorePermit>,
     _queue: DynamicGatePermit,
 }
 
@@ -265,7 +265,30 @@ impl DcPoolCoordinator {
             () = cancel.cancelled() => return Err(EngineError::Canceled),
         };
         Ok(TaskSlotPermit {
-            _global: global_permit,
+            _global: Some(global_permit),
+            _queue: queue_permit,
+        })
+    }
+
+    /// Acquires only the size-classified `appConfig` queue slot, without taking a user-facing
+    /// `limit` task slot. Reserved for internal background media fetches (backup export) so
+    /// they stay bounded by Telegram's small/large queue hints without draining the global
+    /// task allowance or blocking interactive downloads.
+    pub(crate) async fn acquire_queue_slot_only(
+        &self,
+        total_bytes: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<TaskSlotPermit, EngineError> {
+        self.ensure_queue_hints(cancel).await?;
+        let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
+        let gate = if is_large {
+            &self.large_queue_gate
+        } else {
+            &self.small_queue_gate
+        };
+        let queue_permit = gate.acquire(cancel).await?;
+        Ok(TaskSlotPermit {
+            _global: None,
             _queue: queue_permit,
         })
     }
@@ -568,6 +591,41 @@ mod tests {
             poll_once(waiter.as_mut()),
             std::task::Poll::Ready(Err(EngineError::Canceled))
         ));
+        assert_eq!(pool.global_task_sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn queue_only_slot_ignores_global_task_limit() {
+        let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
+        let mut config = EngineConfig::default();
+        config.app.limit = 1;
+        let pool = DcPoolCoordinator::new(
+            &config,
+            backend.clone(),
+            backend,
+            EngineEventBus::new(16, Duration::ZERO),
+        );
+        pool.small_queue_gate.set_limit(4);
+        let _ = pool.hints_once.set(());
+
+        let cancel = CancelToken::new();
+        let held = pool
+            .acquire_task_slot(Some(1024), &cancel)
+            .await
+            .expect("global task slot");
+        assert_eq!(pool.global_task_sem.available_permits(), 0);
+
+        let bypass = pool
+            .acquire_queue_slot_only(Some(1024), &cancel)
+            .await
+            .expect("queue-only slot");
+        assert_eq!(
+            pool.global_task_sem.available_permits(),
+            0,
+            "queue-only slots must not consume the global limit"
+        );
+        drop(bypass);
+        drop(held);
         assert_eq!(pool.global_task_sem.available_permits(), 1);
     }
 

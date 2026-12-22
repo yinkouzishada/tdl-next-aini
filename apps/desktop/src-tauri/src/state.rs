@@ -1753,6 +1753,7 @@ impl DesktopState {
                 restart: false,
                 pause_on_cancel: true,
                 takeout: None,
+                exempt_task_limit: false,
             };
             (Arc::clone(&inner.engine), request)
         };
@@ -2117,6 +2118,7 @@ impl DesktopState {
             restart: false,
             pause_on_cancel: true,
             takeout: None,
+            exempt_task_limit: false,
         };
         let cancel = engine.cancel_token();
         let app = self.app.get().cloned();
