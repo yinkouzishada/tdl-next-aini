@@ -286,6 +286,7 @@ impl TransferKernel {
                     known_total: Some(total_size),
                     destination: Some(req.source_path.clone()),
                     pause_on_cancel: req.pause_on_cancel,
+                    exempt_task_limit: false,
                 },
                 &ctrl,
                 &claim_tracker,

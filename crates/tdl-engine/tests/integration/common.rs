@@ -105,6 +105,7 @@ pub(crate) fn download_request(base_dir: PathBuf, media: MediaDescriptor) -> Ker
         restart: false,
         pause_on_cancel: true,
         takeout: None,
+        exempt_task_limit: false,
     }
 }
 

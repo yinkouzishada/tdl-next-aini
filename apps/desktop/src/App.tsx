@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type ReactElement,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import AccountsPage from "./pages/AccountsPage";
 import ChatsPage from "./pages/ChatsPage";
@@ -21,6 +29,24 @@ import { api, errorText, type BootstrapInfo } from "./lib/api";
 import { accountName, initials } from "./lib/format";
 
 type PageId = "accounts" | "chats" | "downloads" | "transfers" | "send" | "backup" | "settings";
+
+const SIDEBAR_STORAGE_KEY = "tdln.sidebarWidth";
+const SIDEBAR_DEFAULT = 216;
+const SIDEBAR_MIN = 152;
+const SIDEBAR_MAX = 340;
+
+function readSidebarWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    const value = raw === null ? NaN : Number(raw);
+    if (Number.isFinite(value)) {
+      return Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, Math.round(value)));
+    }
+  } catch {
+    /* 本地存储不可用时使用默认宽度 */
+  }
+  return SIDEBAR_DEFAULT;
+}
 
 interface Toast {
   id: number;
@@ -59,11 +85,48 @@ export default function App() {
     }
   });
   const [loginSignal, setLoginSignal] = useState(0);
+  const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
   const toastSeq = useRef(0);
 
   useEffect(() => {
     document.title = "TDL Next";
   }, []);
+
+  const commitSidebarWidth = useCallback((width: number) => {
+    const next = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, Math.round(width)));
+    setSidebarWidth(next);
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+    } catch {
+      /* 忽略持久化失败，本次会话仍生效 */
+    }
+  }, []);
+
+  const startSidebarResize = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      const startX = event.clientX;
+      const startWidth = sidebarWidthRef.current;
+      setResizingSidebar(true);
+      document.body.classList.add("resizing");
+      const onMove = (ev: PointerEvent) => commitSidebarWidth(startWidth + ev.clientX - startX);
+      const onEnd = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        document.body.classList.remove("resizing");
+        setResizingSidebar(false);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+    },
+    [commitSidebarWidth],
+  );
 
   const finishOnboarding = useCallback(() => {
     try {
@@ -125,8 +188,8 @@ export default function App() {
   const activeNav = NAV.find((n) => n.id === page) ?? NAV[0];
 
   return (
-    <div className="shell">
-      <aside className="sidebar">
+    <div className="shell" style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}>
+      <aside className="sidebar" aria-label="侧边栏">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true" />
           <div className="brand-text">
@@ -171,9 +234,31 @@ export default function App() {
               title={boot?.signed_in ? "已登录" : "未登录"}
             />
           </div>
-          <span className="version">v{boot?.version ?? "1.1.0"} · 桌面端</span>
+          <span className="version">v{boot?.version ?? "1.2.0"} · 桌面端</span>
         </div>
       </aside>
+      <button
+        type="button"
+        className={`sidebar-resizer${resizingSidebar ? " dragging" : ""}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整侧边栏宽度，双击恢复默认"
+        title="拖动调整侧边栏宽度，双击恢复默认"
+        onPointerDown={startSidebarResize}
+        onDoubleClick={() => commitSidebarWidth(SIDEBAR_DEFAULT)}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            commitSidebarWidth(sidebarWidthRef.current - 16);
+          } else if (event.key === "ArrowRight") {
+            event.preventDefault();
+            commitSidebarWidth(sidebarWidthRef.current + 16);
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            commitSidebarWidth(SIDEBAR_DEFAULT);
+          }
+        }}
+      />
 
       <div className="main">
         <header className="topbar">
@@ -203,7 +288,7 @@ export default function App() {
               openLoginSignal={loginSignal}
             />
           </div>
-          <div hidden={page !== "chats"}>
+          <div className="page-slot fill" hidden={page !== "chats"}>
             <ChatsPage boot={boot} onGoAccounts={() => setPage("accounts")} onToast={pushToast} />
           </div>
           <div hidden={page !== "downloads"}>

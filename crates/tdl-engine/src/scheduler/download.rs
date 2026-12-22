@@ -68,6 +68,7 @@ impl TransferKernel {
                     known_total,
                     destination: Some(paths.final_path.as_path().to_path_buf()),
                     pause_on_cancel: req.pause_on_cancel,
+                    exempt_task_limit: req.exempt_task_limit,
                 },
                 &ctrl,
                 &claim_tracker,

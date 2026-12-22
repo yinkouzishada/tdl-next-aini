@@ -437,6 +437,7 @@ async fn known_size_payload_swap_with_unknown_replacement_size_switches_to_strea
                     restart: false,
                     pause_on_cancel: false,
                     takeout: None,
+                    exempt_task_limit: false,
                 },
                 engine.cancel_token(),
             )

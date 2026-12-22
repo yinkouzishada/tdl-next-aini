@@ -199,6 +199,7 @@ async fn stream_file_migrate_persists_migrated_dc_in_storage() {
                 restart: false,
                 pause_on_cancel: false,
                 takeout: None,
+                exempt_task_limit: false,
             },
             engine.cancel_token(),
         )

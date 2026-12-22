@@ -220,6 +220,7 @@ async fn run_download_item(
         restart: shared.restart,
         pause_on_cancel: true,
         takeout: shared.takeout.clone(),
+        exempt_task_limit: false,
     };
     let result = engine
         .run_download_with_rewrite(req, shared.rewrite.as_ref(), item_cancel)
