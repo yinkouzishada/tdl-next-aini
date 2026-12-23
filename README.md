@@ -1,8 +1,9 @@
 <div align="center">
   <img src="docs/assets/img/logo.png" width="120" alt="tdl-next logo">
-  <h1>tdl-next</h1>
+  <h1>tdl-NEXT爱你</h1>
   <p><b>Telegram media transfer and backup toolkit: a CLI, a fullscreen TUI and a Tauri desktop app on one headless Rust engine.</b><br>
   A Rust rewrite inspired by <a href="https://github.com/iyear/tdl">iyear/tdl</a>: the <code>tdln</code> command line, a fullscreen terminal UI, and the installable Windows desktop client <b>TDL Next</b>.</p>
+  <p><b>tdl-NEXT爱你</b> (repository <code>tdl-next-aini</code>) is a desktop-focused derivative of <a href="https://github.com/beautifulrem/tdl-next">beautifulrem/tdl-next</a>, distributed under the upstream <b>AGPL-3.0-only</b> license.</p>
   <p>
     <img src="https://img.shields.io/badge/desktop-v1.2.0-blue?style=flat-square" alt="Desktop version: v1.2.0">
     <img src="https://img.shields.io/badge/rust-1.96%2B-orange?style=flat-square" alt="Rust 1.96+">
@@ -15,6 +16,8 @@
   <a href="docs/assets/gui/desktop-chats-dark.png"><img src="docs/assets/gui/desktop-chats-dark.png" width="100%" alt="TDL Next desktop app, Chats and Media page, dark theme"></a>
   <p><sub>TDL Next desktop v1.2.0, Chats &amp; Media page (offline demo data): chat list on the left, independently scrolling media grid on the right.</sub></p>
 </div>
+
+> **Upstream credit**: Thanks to [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next), author [beautifulrem](https://github.com/beautifulrem), original [iyear/tdl](https://github.com/iyear/tdl) author [iyear](https://github.com/iyear), and core contributors [XMLHexagram](https://github.com/XMLHexagram), [lenny-ts](https://github.com/lenny-ts), [ernado](https://github.com/ernado), [EzekialSA](https://github.com/EzekialSA), [cloverzrg](https://github.com/cloverzrg) and others. See [Acknowledgements & license](#acknowledgements--license) and [NOTICE](NOTICE).
 
 ## Three front ends, one engine
 
@@ -366,6 +369,17 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Report se
 
 ## Acknowledgements & license
 
-tdl-next started from the ideas in [iyear/tdl](https://github.com/iyear/tdl) and is built on [grammers](https://codeberg.org/Lonami/grammers) and [ratatui](https://github.com/ratatui/ratatui); the desktop app uses [Tauri](https://tauri.app/) and [React](https://react.dev/). See [NOTICE](NOTICE). Licensed under [AGPL-3.0-only](LICENSE).
+**tdl-NEXT爱你** (`tdl-next-aini`) is a desktop-focused derivative of [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next). The upstream project is licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**; this repository keeps the same license (see [LICENSE](LICENSE)), leaves upstream copyrights untouched, and does not relicense upstream code.
+
+| Party | Credit / link |
+|---|---|
+| Upstream project | [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next) ([upstream LICENSE](https://github.com/beautifulrem/tdl-next/blob/main/LICENSE) · [upstream NOTICE](https://github.com/beautifulrem/tdl-next/blob/main/NOTICE)) |
+| Upstream author | [beautifulrem](https://github.com/beautifulrem) |
+| Original idea & Go `tdl` author | [iyear](https://github.com/iyear) · [iyear/tdl](https://github.com/iyear/tdl) |
+| Core contributors (from upstream history) | [XMLHexagram](https://github.com/XMLHexagram) · [lenny-ts](https://github.com/lenny-ts) · [ernado](https://github.com/ernado) · [EzekialSA](https://github.com/EzekialSA) · [cloverzrg](https://github.com/cloverzrg) and other upstream contributors |
+
+We also thank the upstream ecosystem: [grammers](https://codeberg.org/Lonami/grammers) (Lonami Exo and contributors), [ratatui](https://github.com/ratatui/ratatui), [Tauri](https://tauri.app/), [React](https://react.dev/) and the other dependencies listed in [NOTICE](NOTICE).
+
+Additions in this repository — the desktop app (`apps/desktop/`), documentation, tests and other changes — are likewise distributed under [AGPL-3.0-only](LICENSE). Redistributing derivative works requires keeping them open source with copyright and license notices intact.
 
 Thanks to the [LINUX DO](https://linux.do) community for its support.

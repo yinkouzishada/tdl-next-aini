@@ -1,8 +1,9 @@
 <div align="center">
   <img src="docs/assets/img/logo.png" width="120" alt="tdl-next logo">
-  <h1>tdl-next</h1>
+  <h1>tdl-NEXT爱你</h1>
   <p><b>Telegram 媒体传输与备份工具箱：CLI、全屏 TUI 与 Tauri 桌面端共用同一个 Rust 无头引擎。</b><br>
   基于 <a href="https://github.com/iyear/tdl">iyear/tdl</a> 的思路用 Rust 重写：<code>tdln</code> 命令行、全屏终端界面，以及可安装的 Windows 桌面客户端 <b>TDL Next</b>。</p>
+  <p>本项目 <b>tdl-NEXT爱你</b>（仓库名 <code>tdl-next-aini</code>）是 <a href="https://github.com/beautifulrem/tdl-next">beautifulrem/tdl-next</a> 的桌面端衍生项目，沿用上游 <b>AGPL-3.0-only</b> 许可证。</p>
   <p>
     <img src="https://img.shields.io/badge/desktop-v1.2.0-blue?style=flat-square" alt="桌面端版本：v1.2.0">
     <img src="https://img.shields.io/badge/rust-1.96%2B-orange?style=flat-square" alt="Rust 1.96+">
@@ -15,6 +16,8 @@
   <a href="docs/assets/gui/desktop-chats-dark.png"><img src="docs/assets/gui/desktop-chats-dark.png" width="100%" alt="TDL Next 桌面端「会话与媒体」页（深色主题）"></a>
   <p><sub>TDL Next 桌面端 v1.2.0「会话与媒体」页（离线演示数据）：左侧会话列表，右侧媒体网格独立滚动。</sub></p>
 </div>
+
+> **鸣谢上游**：感谢 [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next) 项目、作者 [beautifulrem](https://github.com/beautifulrem)、原始 [iyear/tdl](https://github.com/iyear/tdl) 作者 [iyear](https://github.com/iyear)，以及核心贡献者 [XMLHexagram](https://github.com/XMLHexagram)、[lenny-ts](https://github.com/lenny-ts)、[ernado](https://github.com/ernado)、[EzekialSA](https://github.com/EzekialSA)、[cloverzrg](https://github.com/cloverzrg) 等。详见文末「[致谢与许可](#致谢与许可)」与 [NOTICE](NOTICE)。
 
 ## 三种入口，一个引擎
 
@@ -366,6 +369,17 @@ English documentation: [docs/README.md](docs/README.md)。
 
 ## 致谢与许可
 
-tdl-next 源自 [iyear/tdl](https://github.com/iyear/tdl) 的思路，基于 [grammers](https://codeberg.org/Lonami/grammers) 与 [ratatui](https://github.com/ratatui/ratatui) 构建，桌面端使用 [Tauri](https://tauri.app/) + [React](https://react.dev/)。详见 [NOTICE](NOTICE)。以 [AGPL-3.0-only](LICENSE) 许可证发布。
+**tdl-NEXT爱你**（`tdl-next-aini`）是基于 [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next) 的桌面端衍生项目。上游项目以 **GNU Affero General Public License v3.0（AGPL-3.0-only）** 发布；本项目沿用同一许可证（见 [LICENSE](LICENSE)），不更改上游版权归属，也不将上游代码改授为其他许可证。
+
+| 对象 | 署名 / 链接 |
+|---|---|
+| 上游项目 | [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next)（[上游 LICENSE](https://github.com/beautifulrem/tdl-next/blob/main/LICENSE) · [上游 NOTICE](https://github.com/beautifulrem/tdl-next/blob/main/NOTICE)） |
+| 上游作者 | [beautifulrem](https://github.com/beautifulrem) |
+| 原始思路与 Go 版 `tdl` 作者 | [iyear](https://github.com/iyear) · [iyear/tdl](https://github.com/iyear/tdl) |
+| 核心贡献者（据上游贡献记录） | [XMLHexagram](https://github.com/XMLHexagram) · [lenny-ts](https://github.com/lenny-ts) · [ernado](https://github.com/ernado) · [EzekialSA](https://github.com/EzekialSA) · [cloverzrg](https://github.com/cloverzrg) 及上游仓库其他贡献者 |
+
+同时感谢上游依赖与生态：[grammers](https://codeberg.org/Lonami/grammers)（Lonami Exo 与贡献者）、[ratatui](https://github.com/ratatui/ratatui)、[Tauri](https://tauri.app/)、[React](https://react.dev/) 等，完整第三方归属见 [NOTICE](NOTICE)。
+
+本项目新增的桌面端（`apps/desktop/`）、文档、测试与其它改动同样以 [AGPL-3.0-only](LICENSE) 发布；对外分发衍生作品须同样开源并保留版权与许可声明。
 
 感谢 [LINUX DO](https://linux.do) 社区的支持。

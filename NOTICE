@@ -1,3 +1,24 @@
+tdl-NEXT爱你 (`tdl-next-aini`) — Derivative Work Notice
+================================================================================
+
+This repository is a desktop-focused derivative work of `beautifulrem/tdl-next`
+(https://github.com/beautifulrem/tdl-next), which is licensed under the GNU
+Affero General Public License v3.0 (`AGPL-3.0-only`). Upstream copyrights and
+attributions remain with their original authors and contributors and are not
+changed by this fork. New additions in this repository are distributed under
+the same `AGPL-3.0-only` license; no upstream code is relicensed.
+
+Upstream credit:
+- Upstream project: beautifulrem/tdl-next
+  (https://github.com/beautifulrem/tdl-next)
+- Upstream author: beautifulrem (https://github.com/beautifulrem)
+- Original idea and Go implementation: iyear/tdl
+  (https://github.com/iyear/tdl), author iyear (https://github.com/iyear)
+- Core contributors from upstream history: XMLHexagram, lenny-ts, ernado,
+  EzekialSA, cloverzrg, and all other contributors to the upstream repository
+
+--------------------------------------------------------------------------------
+
 tdl-next (`beautifulrem/tdl-next`) — Copyright & Third-Party Attribution Notice
 ================================================================================
 
