@@ -385,3 +385,5 @@ We also thank the upstream ecosystem: [grammers](https://codeberg.org/Lonami/gra
 Additions in this repository — the desktop app (`apps/desktop/`), documentation, tests and other changes — are likewise distributed under [AGPL-3.0-only](LICENSE). Redistributing derivative works requires keeping them open source with copyright and license notices intact.
 
 Thanks to the [LINUX DO](https://linux.do) community for its support.
+
+Lastly, due to my network environment and account limitations, I am unable to properly test whether the upload and download speeds are satisfactory. If you encounter any issues while using it, please remember to submit an issue. I will fix them if I am able to; if not, I would appreciate your help in improving it.
