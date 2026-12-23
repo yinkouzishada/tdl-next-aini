@@ -129,7 +129,7 @@ Every export gets a unique directory `<root>/<chat title>_<UTC timestamp>/`. The
 
 ### Install the desktop app (Windows)
 
-Get `TDL Next_1.2.0_x64-setup.exe` from the release channel, or use a build from this repository (`apps/desktop/src-tauri/target/release/bundle/nsis/`). It is a per-user NSIS installer:
+Download the latest `TDL Next_1.2.0_x64-setup.exe` (with `SHA256SUMS.txt`) from [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest), or use a build from this repository (`apps/desktop/src-tauri/target/release/bundle/nsis/`). It is a per-user NSIS installer:
 
 - Requires Windows 10/11 x64 and the WebView2 Runtime (built into Windows 11; the installer embeds a bootstrapper and installs it online when missing).
 - No administrator rights; installs to `%LOCALAPPDATA%\TDL Next` by default. If you choose another directory, uninstall using the `uninstall.exe` there.
@@ -164,7 +164,7 @@ Frontend type check and build: `npm run build` (`tsc --noEmit && vite build`).
 
 ### Install the CLI / TUI
 
-> Note: CLI/TUI release scripts, the npm package and the GHCR image are still published by the upstream `beautifulrem/tdl-next` project. The desktop installer is built from this repository (`npm run tauri build`); this repository does not publish GitHub Releases yet.
+> Note: [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases) in this repository currently ship only the desktop installer, built from this source tree with `npm run tauri build`. CLI/TUI release scripts, the npm package and the GHCR image are still published by the upstream `beautifulrem/tdl-next` project.
 
 ```sh
 # macOS and Linux (checks SHA-256 against the release checksums; no root needed)

@@ -129,7 +129,7 @@
 
 ### 安装桌面端（Windows）
 
-从发布渠道获取 `TDL Next_1.2.0_x64-setup.exe`，或使用本仓库构建的安装包（`apps/desktop/src-tauri/target/release/bundle/nsis/`）。安装器为按当前用户的 NSIS 安装包：
+从 [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest) 下载最新的 `TDL Next_1.2.0_x64-setup.exe`（附 `SHA256SUMS.txt` 校验文件），也可以使用本仓库构建的安装包（`apps/desktop/src-tauri/target/release/bundle/nsis/`）。安装器为按当前用户的 NSIS 安装包：
 
 - 需要 Windows 10/11 x64 与 WebView2 Runtime（Windows 11 自带；安装包内嵌引导程序，缺失时自动联网安装）。
 - 无需管理员权限，默认安装到 `%LOCALAPPDATA%\TDL Next`；如安装时改到其他目录，卸载时使用该目录下的 `uninstall.exe`。
@@ -164,7 +164,7 @@ npm run tauri build    # 发布构建并生成安装包
 
 ### 安装 CLI / TUI
 
-> 说明：CLI/TUI 的发布脚本、npm 包与 GHCR 镜像目前仍由上游 `beautifulrem/tdl-next` 发布；桌面端安装包由本仓库源码构建（`npm run tauri build`），本仓库暂未发布 GitHub Releases。
+> 说明：本仓库的 [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases) 目前只发布桌面端安装包（由本仓库源码 `npm run tauri build` 构建）；CLI/TUI 的发布脚本、npm 包与 GHCR 镜像仍由上游 `beautifulrem/tdl-next` 发布。
 
 ```sh
 # macOS 与 Linux（按发布校验和核对 SHA-256，无需 root）
