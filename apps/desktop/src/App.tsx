@@ -66,7 +66,7 @@ const NAV: {
   { id: "accounts", label: "账号", icon: IconAccounts, enabled: true, title: "账号", desc: "登录、切换与退出 Telegram 账号" },
   { id: "chats", label: "会话", icon: IconChats, enabled: true, title: "会话", desc: "浏览可访问的私聊、群组与频道" },
   { id: "downloads", label: "下载", icon: IconTransfers, enabled: true, title: "新建下载", desc: "从链接或导出文件解析媒体并下载，支持过滤、预览与断点续传" },
-  { id: "transfers", label: "传输", icon: IconQueue, enabled: true, title: "传输队列", desc: "运行中任务、暂停 / 恢复 / 取消、吞吐曲线与历史记录" },
+  { id: "transfers", label: "传输", icon: IconQueue, enabled: true, title: "传输队列", desc: "运行中任务、失败重试、分组分页记录、吞吐曲线与历史" },
   { id: "send", label: "发送", icon: IconSend, enabled: true, title: "发送", desc: "上传本地文件，或转发 / 克隆已有消息到目标会话" },
   { id: "backup", label: "备份", icon: IconBackup, enabled: true, title: "备份与导出", desc: "单会话全量导出 HTML / JSON，可选时间范围与媒体下载，支持断点续传" },
   { id: "settings", label: "设置", icon: IconSettings, enabled: true, title: "设置", desc: "网络代理与运行信息" },
@@ -234,7 +234,7 @@ export default function App() {
               title={boot?.signed_in ? "已登录" : "未登录"}
             />
           </div>
-          <span className="version">v{boot?.version ?? "1.2.0"} · 桌面端</span>
+          <span className="version">v{boot?.version ?? "1.2.1"} · 桌面端</span>
         </div>
       </aside>
       <button

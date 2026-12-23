@@ -7,8 +7,10 @@ import {
   type BootstrapInfo,
   type HistoryDto,
   type TaskDto,
+  type TransferCategory,
   type TransferNotice,
-  type TransfersPayload,
+  type TransferRecordCounts,
+  type TransferRecords,
 } from "../lib/api";
 import {
   baseName,
@@ -94,10 +96,25 @@ interface Row {
   rateLimitUntilMs: number | null;
 }
 
+interface PageQuery {
+  category: TransferCategory;
+  page: number;
+  pageSize: number;
+}
+
 const ACTIVE_STATES = new Set(["Queued", "Resolving", "Running", "WaitingRateLimit"]);
 const LIVE_PURGE_STATES = new Set(["Completed", "Failed", "Canceled", "Paused"]);
 const SAMPLE_INTERVAL_MS = 250;
 const WINDOW_POINTS = 240; // 60 s of samples
+const PAGE_SIZES = [30, 50, 100] as const;
+const DEFAULT_PAGE_SIZE = 30;
+const EMPTY_COUNTS: TransferRecordCounts = {
+  active: 0,
+  paused: 0,
+  failed: 0,
+  completed: 0,
+  canceled: 0,
+};
 
 function newLive(taskId: string, namespace: string, kind: string): LiveTask {
   return {
@@ -116,10 +133,127 @@ function newLive(taskId: string, namespace: string, kind: string): LiveTask {
   };
 }
 
+function taskToRow(task: TaskDto): Row {
+  return {
+    id: task.id,
+    kind: task.kind,
+    state: task.state,
+    destination: task.destination ?? "",
+    totalBytes: task.totalBytes,
+    bytesDone: task.bytesDone,
+    fileName: task.fileName,
+    attempt: task.attempt,
+    lastError: task.lastError,
+    updatedAtMs: task.updatedAtMs,
+    bytesPerSec: 0,
+    etaSeconds: null,
+    activeWorkers: 0,
+    targetWorkers: 0,
+    rateLimitUntilMs: task.rateLimitUntilMs,
+  };
+}
+
 function taskName(row: { destination: string; fileName?: string | null; id: string }): string {
   if (row.destination) return baseName(row.destination);
   if (row.fileName) return row.fileName;
   return `任务 ${row.id.slice(0, 8)}`;
+}
+
+function pageItems(current: number, totalPages: number): Array<number | "ellipsis"> {
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, index) => index + 1);
+  const wanted = new Set<number>([1, totalPages, current - 1, current, current + 1]);
+  if (current <= 4) [2, 3, 4, 5].forEach((page) => wanted.add(page));
+  if (current >= totalPages - 3) {
+    [totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1].forEach((page) => wanted.add(page));
+  }
+  const sorted = [...wanted].filter((page) => page >= 1 && page <= totalPages).sort((a, b) => a - b);
+  const items: Array<number | "ellipsis"> = [];
+  let previous = 0;
+  for (const page of sorted) {
+    if (page - previous > 1) items.push("ellipsis");
+    items.push(page);
+    previous = page;
+  }
+  return items;
+}
+
+function Pager({
+  page,
+  pageSize,
+  total,
+  loading,
+  onPage,
+  onPageSize,
+}: {
+  page: number;
+  pageSize: number;
+  total: number;
+  loading: boolean;
+  onPage: (page: number) => void;
+  onPageSize: (size: number) => void;
+}) {
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const current = Math.min(Math.max(1, page), totalPages);
+  const items = pageItems(current, totalPages);
+  return (
+    <div className="transfer-pager">
+      <label className="pager-side">
+        每页
+        <select value={pageSize} onChange={(event) => onPageSize(Number(event.target.value))} disabled={loading} aria-label="每页条数">
+          {PAGE_SIZES.map((size) => (
+            <option key={size} value={size}>
+              {size} 条
+            </option>
+          ))}
+        </select>
+      </label>
+      <nav className="pager-pages" aria-label="分页">
+        <button type="button" className="pager-btn" disabled={loading || current <= 1} onClick={() => onPage(1)}>
+          首页
+        </button>
+        <button type="button" className="pager-btn" disabled={loading || current <= 1} onClick={() => onPage(current - 1)}>
+          上一页
+        </button>
+        {items.map((item, index) =>
+          item === "ellipsis" ? (
+            <span key={`ellipsis-${index}`} className="pager-ellipsis">
+              …
+            </span>
+          ) : (
+            <button
+              key={item}
+              type="button"
+              className={`pager-btn${item === current ? " active" : ""}`}
+              aria-current={item === current ? "page" : undefined}
+              disabled={loading}
+              onClick={() => onPage(item)}
+            >
+              {item}
+            </button>
+          ),
+        )}
+        <button
+          type="button"
+          className="pager-btn"
+          disabled={loading || current >= totalPages}
+          onClick={() => onPage(current + 1)}
+        >
+          下一页
+        </button>
+        <button
+          type="button"
+          className="pager-btn"
+          disabled={loading || current >= totalPages}
+          onClick={() => onPage(totalPages)}
+        >
+          末页
+        </button>
+      </nav>
+      <span className="pager-side pager-info">
+        第 {current} / {totalPages} 页 · 共 {total} 条
+      </span>
+    </div>
+  );
 }
 
 function ThroughputChart({
@@ -187,27 +321,45 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
   const namespace = boot?.namespace ?? null;
   const signedIn = boot?.signed_in ?? false;
 
-  const [payload, setPayload] = useState<TransfersPayload | null>(null);
+  const [records, setRecords] = useState<TransferRecords | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [live, setLive] = useState<Record<string, LiveTask>>({});
   const [samples, setSamples] = useState<{ t: number; speed: number }[]>([]);
+
+  const [category, setCategory] = useState<TransferCategory>("active");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
 
   const liveRef = useRef(live);
   useEffect(() => {
     liveRef.current = live;
   }, [live]);
 
+  const queryRef = useRef<PageQuery>({ category, page, pageSize });
+  queryRef.current = { category, page, pageSize };
+
+  const requestSeq = useRef(0);
   const refreshTimer = useRef<number | undefined>(undefined);
 
-  const loadTransfers = useCallback(async () => {
+  const fetchPage = useCallback(async (query: PageQuery, quiet: boolean) => {
+    const seq = ++requestSeq.current;
+    if (!quiet) setLoading(true);
     try {
-      const result = await api.listTransfers();
-      setPayload(result);
+      const result = await api.listTransferRecords({
+        category: query.category,
+        page: query.page,
+        pageSize: query.pageSize,
+      });
+      if (seq !== requestSeq.current) return;
+      setRecords(result);
       setLoadError(null);
     } catch (err) {
-      setLoadError(errorText(err));
+      if (seq === requestSeq.current) setLoadError(errorText(err));
+    } finally {
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, []);
 
@@ -215,27 +367,40 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
     if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
     refreshTimer.current = window.setTimeout(() => {
       refreshTimer.current = undefined;
-      void loadTransfers();
+      void fetchPage(queryRef.current, true);
     }, 380);
-  }, [loadTransfers]);
+  }, [fetchPage]);
 
   const manualRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await loadTransfers();
+      await fetchPage(queryRef.current, true);
     } finally {
       setRefreshing(false);
     }
-  }, [loadTransfers]);
+  }, [fetchPage]);
 
-  // Reload when switching namespace.
+  // Reset view and live overlays when switching namespace.
   useEffect(() => {
     setLive({});
     setSamples([]);
-    setPayload(null);
+    setRecords(null);
     setLoadError(null);
-    void loadTransfers();
-  }, [namespace, loadTransfers]);
+    setCategory("active");
+    setPage(1);
+  }, [namespace]);
+
+  // Load the selected status group/page.
+  useEffect(() => {
+    void fetchPage({ category, page, pageSize }, false);
+  }, [namespace, category, page, pageSize, fetchPage]);
+
+  // Keep the current page inside range when counts shrink (e.g. after retrying a failure).
+  useEffect(() => {
+    if (!records || records.category !== category || records.pageSize !== pageSize) return;
+    const pages = Math.max(1, Math.ceil(records.total / records.pageSize));
+    if (page > pages) setPage(pages);
+  }, [records, category, pageSize, page]);
 
   useEffect(() => {
     const dispose: Array<() => void> = [];
@@ -295,7 +460,15 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
             delete copy[s.task_id];
             return copy;
           }
-          return { ...prev, [s.task_id]: { ...cur, state: s.to, bytesPerSec: s.to === "Running" ? cur.bytesPerSec : 0, etaSeconds: s.to === "Running" ? cur.etaSeconds : null } };
+          return {
+            ...prev,
+            [s.task_id]: {
+              ...cur,
+              state: s.to,
+              bytesPerSec: s.to === "Running" ? cur.bytesPerSec : 0,
+              etaSeconds: s.to === "Running" ? cur.etaSeconds : null,
+            },
+          };
         });
         scheduleRefresh();
       }
@@ -333,58 +506,41 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
     return () => window.clearInterval(id);
   }, [namespace]);
 
-  const rows = useMemo<Row[]>(() => {
-    const map = new Map<string, Row>();
-    for (const task of (payload?.tasks ?? []) as TaskDto[]) {
-      map.set(task.id, {
-        id: task.id,
-        kind: task.kind,
-        state: task.state,
-        destination: task.destination ?? "",
-        totalBytes: task.totalBytes,
-        bytesDone: task.bytesDone,
-        fileName: task.fileName,
-        attempt: task.attempt,
-        lastError: task.lastError,
-        updatedAtMs: task.updatedAtMs,
-        bytesPerSec: 0,
-        etaSeconds: null,
-        activeWorkers: 0,
-        targetWorkers: 0,
-        rateLimitUntilMs: task.rateLimitUntilMs,
-      });
-    }
-    for (const task of Object.values(live)) {
-      if (namespace !== null && task.namespace !== namespace) continue;
-      const existing = map.get(task.taskId);
-      map.set(task.taskId, {
-        id: task.taskId,
-        kind: task.kind || existing?.kind || "Download",
-        state: task.state || existing?.state || "Queued",
-        destination: task.destination || existing?.destination || "",
-        totalBytes: task.totalBytes || existing?.totalBytes || 0,
-        bytesDone: Math.max(task.bytesDone, existing?.bytesDone ?? 0),
-        fileName: existing?.fileName ?? null,
-        attempt: existing?.attempt ?? 0,
-        lastError: existing?.lastError ?? null,
-        updatedAtMs: task.updatedAtMs || existing?.updatedAtMs || 0,
-        bytesPerSec: task.bytesPerSec,
-        etaSeconds: task.etaSeconds,
-        activeWorkers: task.activeWorkers,
-        targetWorkers: task.targetWorkers,
-        rateLimitUntilMs: existing?.rateLimitUntilMs ?? null,
-      });
-    }
-    const weight = (state: string) => {
-      if (state === "Running" || state === "Resolving" || state === "WaitingRateLimit" || state === "Queued") return 0;
-      if (state === "Paused") return 1;
-      if (state === "Failed") return 2;
-      return 3;
-    };
-    return Array.from(map.values()).sort((a, b) => weight(a.state) - weight(b.state) || b.updatedAtMs - a.updatedAtMs);
-  }, [payload, live, namespace]);
+  const counts = records?.counts ?? EMPTY_COUNTS;
+  const pageData =
+    records && records.category === category && records.page === page && records.pageSize === pageSize
+      ? records
+      : null;
 
-  const activeRows = rows.filter((r) => ACTIVE_STATES.has(r.state));
+  const queueRows = useMemo<Row[]>(() => {
+    if (!pageData || (category !== "active" && category !== "failed")) return [];
+    const map = new Map<string, Row>();
+    for (const task of pageData.tasks) map.set(task.id, taskToRow(task));
+    if (category === "active") {
+      for (const task of Object.values(live)) {
+        if (namespace !== null && task.namespace !== namespace) continue;
+        const existing = map.get(task.taskId);
+        if (!existing) continue;
+        map.set(task.taskId, {
+          ...existing,
+          kind: task.kind || existing.kind,
+          state: task.state || existing.state,
+          destination: task.destination || existing.destination,
+          totalBytes: task.totalBytes || existing.totalBytes,
+          bytesDone: Math.max(task.bytesDone, existing.bytesDone),
+          bytesPerSec: task.bytesPerSec,
+          etaSeconds: task.etaSeconds,
+          activeWorkers: task.activeWorkers,
+          targetWorkers: task.targetWorkers,
+          updatedAtMs: task.updatedAtMs || existing.updatedAtMs,
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [pageData, category, live, namespace]);
+
+  const historyRows = pageData?.history ?? [];
+
   const currentSpeed = useMemo(() => {
     let speed = 0;
     for (const t of Object.values(live)) {
@@ -394,7 +550,6 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
     return speed;
   }, [live, namespace]);
   const peak = useMemo(() => samples.reduce((max, s) => Math.max(max, s.speed), 0), [samples]);
-  const history = payload?.history ?? [];
 
   const pauseTask = async (row: Row) => {
     setBusyId(row.id);
@@ -413,7 +568,7 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
     setBusyId(row.id);
     try {
       await api.resumeTransfer(row.id);
-      onToast(`已开始恢复 ${taskName(row)}`);
+      onToast(row.state === "Failed" ? `已重新开始 ${taskName(row)}` : `已开始恢复 ${taskName(row)}`);
       scheduleRefresh();
     } catch (err) {
       onToast(errorText(err), "error");
@@ -435,12 +590,106 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
     }
   };
 
+  const renderQueueRow = (row: Row) => {
+    const active = ACTIVE_STATES.has(row.state);
+    const failed = row.state === "Failed";
+    const resumable = (row.state === "Paused" || row.state === "Failed") && row.kind === "Download";
+    const canCancel = active || row.state === "Paused" || failed;
+    const percent = progressPercent(row.bytesDone, row.totalBytes);
+    const busy = busyId === row.id;
+    return (
+      <li key={row.id} className={`transfer-row${failed ? " failed-row" : ""}`}>
+        <div className="transfer-main">
+          <div className="transfer-top">
+            <strong className="transfer-name" title={row.destination || row.fileName || row.id}>
+              {taskName(row)}
+            </strong>
+            <span className={`kind-pill k-${row.kind}`}>{transferKindLabel(row.kind)}</span>
+            <span className={`state-pill s-${row.state}`}>{transferStateLabel(row.state)}</span>
+            {row.attempt > 1 ? <span className="tag">重试 {row.attempt - 1} 次</span> : null}
+          </div>
+          <div className="progress">
+            <span style={{ width: `${percent}%` }} />
+          </div>
+          <div className="task-meta">
+            <span>
+              {formatBytes(row.bytesDone)} / {row.totalBytes > 0 ? formatBytes(row.totalBytes) : "未知大小"}（{percent.toFixed(0)}%）
+            </span>
+            {active ? <span>{formatSpeed(row.bytesPerSec)}</span> : null}
+            {active ? <span>剩余 {formatEta(row.etaSeconds)}</span> : null}
+            {row.rateLimitUntilMs !== null && row.rateLimitUntilMs > Date.now() ? (
+              <span className="rate-limit-note">
+                限速冷却 剩余 {Math.ceil((row.rateLimitUntilMs - Date.now()) / 1000)} 秒
+              </span>
+            ) : null}
+            {active && row.targetWorkers > 0 ? (
+              <span title="活跃 worker / 目标 worker（目标值受自适应限速影响）">
+                worker {row.activeWorkers}/{row.targetWorkers}
+              </span>
+            ) : null}
+            {row.destination ? (
+              <span className="path-hint" title={row.destination}>
+                {row.destination}
+              </span>
+            ) : null}
+          </div>
+          {row.lastError ? (
+            <div className="row-error">
+              <strong>{failed ? "失败原因：" : "上次错误："}</strong>
+              {row.lastError}
+            </div>
+          ) : null}
+        </div>
+        <div className="transfer-actions">
+          {active ? (
+            <button type="button" className="btn small" onClick={() => void pauseTask(row)} disabled={busy}>
+              暂停
+            </button>
+          ) : null}
+          {resumable ? (
+            <button type="button" className="btn small primary" onClick={() => void resumeTask(row)} disabled={busy}>
+              {failed ? "重试下载" : "恢复"}
+            </button>
+          ) : null}
+          {!active && row.state !== "Paused" && row.kind !== "Download" ? (
+            <span className="muted-note" title="上传与转发任务不保存目标会话，需重新运行原命令">
+              需重跑原命令
+            </span>
+          ) : null}
+          {canCancel ? (
+            <button type="button" className="btn small danger-outline" onClick={() => void cancelTask(row)} disabled={busy}>
+              取消
+            </button>
+          ) : null}
+        </div>
+      </li>
+    );
+  };
+
+  const tabs: Array<{ id: TransferCategory; label: string; count: number }> = [
+    { id: "active", label: "进行中", count: counts.active + counts.paused },
+    { id: "failed", label: "失败", count: counts.failed },
+    { id: "completed", label: "已完成", count: counts.completed },
+    { id: "canceled", label: "已取消", count: counts.canceled },
+  ];
+
+  const totalForPager = pageData?.total ?? 0;
+  const isQueueTab = category === "active" || category === "failed";
+  const emptyText =
+    category === "active"
+      ? "当前没有进行中的传输任务。可以到「下载」页新建下载，或到「备份」页继续导出。"
+      : category === "failed"
+        ? "当前没有失败任务。失败任务会保留已下载的分块并集中列在这里，方便重试或取消。"
+        : category === "completed"
+          ? "还没有已完成的传输记录。"
+          : "没有已取消的传输记录。";
+
   return (
     <div className="page">
       <div className="page-head">
         <div>
           <h1>传输队列</h1>
-          <p>实时查看运行中的下载任务与吞吐，支持暂停、恢复与取消；下方保留最近完成的历史记录。</p>
+          <p>实时查看运行中的下载任务与吞吐；所有传输记录按进行中、失败、已完成、已取消分组，可分页查看并单独重试失败的下载。</p>
         </div>
         <div className="page-actions">
           <button type="button" className="btn ghost" onClick={() => void manualRefresh()} disabled={refreshing}>
@@ -461,14 +710,14 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
 
       {loadError ? (
         <div className="alert error" role="alert">
-          读取传输数据失败：{loadError}
+          读取传输记录失败：{loadError}
         </div>
       ) : null}
 
       <div className="stat-cards">
         <div className="stat-card">
           <span>活动任务</span>
-          <b>{activeRows.length}</b>
+          <b>{counts.active}</b>
         </div>
         <div className="stat-card">
           <span>当前速度</span>
@@ -480,7 +729,7 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
         </div>
         <div className="stat-card">
           <span>历史记录</span>
-          <b>{history.length}</b>
+          <b>{counts.completed + counts.canceled}</b>
         </div>
       </div>
 
@@ -498,107 +747,58 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
         <header className="panel-head">
           <div>
             <h3>
-              队列 <span className="count">{rows.length}</span>
+              传输记录 <span className="count">{counts.active + counts.paused + counts.failed + counts.completed + counts.canceled}</span>
             </h3>
-            <p className="field-help">未完成、已暂停或失败的任务。暂停的任务会保留已下载进度，恢复时从断点继续。</p>
+            <p className="field-help">
+              「进行中」包含排队、运行、限速等待与已暂停的任务；「失败」集中列出可重试的失败任务；已完成与已取消为历史记录，支持翻页与每页条数切换。
+            </p>
           </div>
         </header>
 
-        {payload === null && !loadError ? (
+        <div className="transfer-tabs" role="tablist" aria-label="传输状态分组">
+          {tabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={category === tab.id}
+              className={`transfer-tab${category === tab.id ? " active" : ""}${tab.id === "failed" && tab.count > 0 ? " has-failed" : ""}`}
+              onClick={() => {
+                setCategory(tab.id);
+                setPage(1);
+              }}
+            >
+              {tab.label}
+              <span className="tab-count">{tab.count}</span>
+            </button>
+          ))}
+        </div>
+
+        {!pageData ? (
           <div className="empty-inline">
-            <p>正在读取本地任务队列…</p>
+            <p>{loadError ? "读取失败，请点击右上角刷新重试。" : "正在读取传输记录…"}</p>
           </div>
-        ) : rows.length === 0 ? (
+        ) : isQueueTab ? (
+          queueRows.length === 0 ? (
+            <div className="empty-inline">
+              <p>{emptyText}</p>
+            </div>
+          ) : (
+            <>
+              {category === "failed" ? (
+                <div className="alert warn failed-hint" role="status">
+                  失败任务保留了断点：下载任务可直接点「重试下载」续传，也可以取消；上传与转发任务需重新发起。
+                </div>
+              ) : null}
+              <ul className="transfer-list">{queueRows.map(renderQueueRow)}</ul>
+            </>
+          )
+        ) : historyRows.length === 0 ? (
           <div className="empty-inline">
-            <p>队列里没有未完成的任务。可以到「下载」页新建下载。</p>
+            <p>{emptyText}</p>
           </div>
         ) : (
-          <ul className="transfer-list">
-            {rows.map((row) => {
-              const active = ACTIVE_STATES.has(row.state);
-              const resumable = (row.state === "Paused" || row.state === "Failed" || row.state === "Queued") && row.kind === "Download";
-              const canCancel = active || row.state === "Paused" || row.state === "Failed";
-              const percent = progressPercent(row.bytesDone, row.totalBytes);
-              const busy = busyId === row.id;
-              return (
-                <li key={row.id} className="transfer-row">
-                  <div className="transfer-main">
-                    <div className="transfer-top">
-                      <strong className="transfer-name" title={row.destination || row.fileName || row.id}>
-                        {taskName(row)}
-                      </strong>
-                      <span className={`kind-pill k-${row.kind}`}>{transferKindLabel(row.kind)}</span>
-                      <span className={`state-pill s-${row.state}`}>{transferStateLabel(row.state)}</span>
-                      {row.attempt > 1 ? <span className="tag">重试 {row.attempt - 1} 次</span> : null}
-                    </div>
-                    <div className="progress">
-                      <span style={{ width: `${percent}%` }} />
-                    </div>
-                    <div className="task-meta">
-                      <span>
-                        {formatBytes(row.bytesDone)} / {row.totalBytes > 0 ? formatBytes(row.totalBytes) : "未知大小"}（{percent.toFixed(0)}%）
-                      </span>
-                      {active ? <span>{formatSpeed(row.bytesPerSec)}</span> : null}
-                      {active ? <span>剩余 {formatEta(row.etaSeconds)}</span> : null}
-                      {row.rateLimitUntilMs !== null && row.rateLimitUntilMs > Date.now() ? (
-                        <span className="rate-limit-note">
-                          限速冷却 剩余 {Math.ceil((row.rateLimitUntilMs - Date.now()) / 1000)} 秒
-                        </span>
-                      ) : null}
-                      {active && row.targetWorkers > 0 ? (
-                        <span title="活跃 worker / 目标 worker（目标值受自适应限速影响）">
-                          worker {row.activeWorkers}/{row.targetWorkers}
-                        </span>
-                      ) : null}
-                      {row.destination ? <span className="path-hint" title={row.destination}>{row.destination}</span> : null}
-                    </div>
-                    {row.lastError ? <div className="row-error">上次错误：{row.lastError}</div> : null}
-                  </div>
-                  <div className="transfer-actions">
-                    {active ? (
-                      <button type="button" className="btn small" onClick={() => void pauseTask(row)} disabled={busy}>
-                        暂停
-                      </button>
-                    ) : null}
-                    {resumable ? (
-                      <button type="button" className="btn small primary" onClick={() => void resumeTask(row)} disabled={busy}>
-                        恢复
-                      </button>
-                    ) : null}
-                    {!active && row.state !== "Paused" && row.kind !== "Download" ? (
-                      <span className="muted-note" title="上传与转发任务不保存目标会话，需重新运行原命令">
-                        需重跑原命令
-                      </span>
-                    ) : null}
-                    {canCancel ? (
-                      <button type="button" className="btn small danger-outline" onClick={() => void cancelTask(row)} disabled={busy}>
-                        取消
-                      </button>
-                    ) : null}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
-
-      <section className="card panel">
-        <header className="panel-head">
-          <div>
-            <h3>
-              历史记录 <span className="count">{history.length}</span>
-            </h3>
-            <p className="field-help">最近完成、失败或取消的传输（最多显示 200 条）。</p>
-          </div>
-        </header>
-
-        {history.length === 0 ? (
-          <div className="empty-inline">
-            <p>还没有历史记录。</p>
-          </div>
-        ) : (
-          <div className="table-wrap history-table">
+          <div className="table-wrap history-table transfer-history-table">
             <table className="data-table">
               <thead>
                 <tr>
@@ -612,7 +812,7 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
                 </tr>
               </thead>
               <tbody>
-                {history.slice(0, 100).map((entry: HistoryDto) => (
+                {historyRows.map((entry: HistoryDto) => (
                   <tr key={entry.id}>
                     <td className="dest-cell" title={entry.destination ?? ""}>
                       {entry.destination ? baseName(entry.destination) : `任务 ${entry.taskId.slice(0, 8)}`}
@@ -631,6 +831,20 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
             </table>
           </div>
         )}
+
+        {pageData && totalForPager > 0 ? (
+          <Pager
+            page={page}
+            pageSize={pageSize}
+            total={totalForPager}
+            loading={loading}
+            onPage={setPage}
+            onPageSize={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
+          />
+        ) : null}
       </section>
     </div>
   );

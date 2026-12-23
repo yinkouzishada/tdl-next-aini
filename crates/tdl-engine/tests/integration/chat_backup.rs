@@ -8,7 +8,9 @@ use tdl_engine::{
     ChatBackupOptions, ChatBackupProgress, ChatBackupSummary, EngineError, run_chat_backup,
 };
 use tdl_protocol::{PeerIdKind, PeerRefData};
-use tdl_testkit::{MockMessageExtras, MockMessageSpec, MockTelegramCluster};
+use tdl_testkit::{
+    GenericFaultAction, GenericFaultRule, MockMessageExtras, MockMessageSpec, MockTelegramCluster,
+};
 
 use crate::common::setup_engine;
 
@@ -385,5 +387,53 @@ async fn chat_backup_parallel_scan_covers_large_history_with_start_bound() {
         .collect();
     let expected_ids: Vec<i64> = (i64::from(START_ID)..=i64::from(LAST_ID)).collect();
     assert_eq!(ids, expected_ids, "all messages present once, sorted ascending");
+    engine.shutdown().await.expect("shutdown");
+}
+
+
+#[tokio::test]
+async fn chat_backup_retries_upload_getfile_timeout() {
+    let cluster = MockTelegramCluster::start().await;
+    cluster.seed_default_e2e().await;
+    let payload = MockTelegramCluster::deterministic_bytes(32_768, 99);
+    cluster.seed_file(5_001, payload.clone()).await;
+    cluster
+        .seed_message_rich(
+            MockMessageSpec::new(CHANNEL_ID, 51, "timeout clip").with_file(5_001, "timeout.bin"),
+            MockMessageExtras {
+                date: Some(RANGE_START),
+                from_id: Some(1001),
+                mime_type: Some("application/octet-stream".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    // First upload.getFile is rejected with Telegram's server-side file timeout (-503).
+    cluster
+        .faults
+        .update(|faults| {
+            let mut rule = GenericFaultRule::new("upload.getFile", GenericFaultAction::RpcError);
+            rule.code = -503;
+            rule.message = "Timeout caused by upload.getFile".to_string();
+            rule.remaining = Some(1);
+            faults.generic_rules.push(rule);
+        })
+        .await;
+
+    let (tmp, engine, _backend) = setup_engine(&cluster, AppConfig::default()).await;
+    let out_dir = tmp.path().join("timeout-retry");
+    let mut opts = options(&out_dir, Some(RANGE_START), Some(RANGE_START));
+    opts.export_html = false;
+    let summary = run_chat_backup(&engine, opts, &engine.cancel_token(), &|_| {})
+        .await
+        .expect("backup should retry the timed-out chunk");
+    assert_eq!(summary.media_total, 1);
+    assert_eq!(summary.media_done, 1);
+    assert_eq!(summary.media_failed, 0);
+    assert!(summary.failed_media.is_empty());
+    let doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out_dir.join("data/export.json")).unwrap()).unwrap();
+    let rel = doc["messages"][0]["media"]["file"].as_str().expect("media path");
+    assert_eq!(std::fs::read(out_dir.join(rel)).unwrap(), payload);
     engine.shutdown().await.expect("shutdown");
 }

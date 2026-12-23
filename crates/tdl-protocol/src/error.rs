@@ -163,6 +163,18 @@ impl ProtocolError {
             | "LOCATION_INVALID"
             | "CHAT_ID_INVALID"
             | "USER_ID_INVALID" => Self::NotFound(err.to_string()),
+            // Telegram reports a server-side file-fetch timeout as RPC -503 with the
+            // message "Timeout caused by upload.getFile". It is transient: surface it as
+            // `TransientDisconnect` so chunk fetchers can back off and retry the chunk
+            // instead of failing the whole transfer on the first occurrence.
+            _ if matches!(err.code, 503 | -503)
+                && err
+                    .name
+                    .to_ascii_lowercase()
+                    .contains("timeout caused by upload.getfile") =>
+            {
+                Self::TransientDisconnect(err.to_string())
+            }
             _ => match err.code {
                 400 => Self::InvalidInput(err.to_string()),
                 401 | 403 => Self::PermissionDenied(err.to_string()),
@@ -361,6 +373,22 @@ mod tests {
                 "{name} must map to FileReferenceExpired"
             );
         }
+    }
+
+    #[test]
+    fn upload_getfile_timeout_503_is_transient() {
+        for code in [503, -503] {
+            let err = ProtocolError::from_rpc_error(&rpc(code, "Timeout caused by upload.getFile"));
+            assert!(
+                matches!(err, ProtocolError::TransientDisconnect(_)),
+                "code {code} timeout must be transient, got {err:?}"
+            );
+        }
+        // Other -503 messages stay protocol violations rather than being broadly retried.
+        assert!(matches!(
+            ProtocolError::from_rpc_error(&rpc(-503, "Timeout caused by somethingElse")),
+            ProtocolError::ProtocolViolation(_)
+        ));
     }
 
     #[test]

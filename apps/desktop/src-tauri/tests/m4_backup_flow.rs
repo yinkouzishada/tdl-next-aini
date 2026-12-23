@@ -123,12 +123,14 @@ async fn desktop_chat_backup_job_runs_completes_and_persists() {
     assert!(bad_range.contains("开始时间不能晚于结束时间"), "{bad_range}");
     assert!(state.list_backup_jobs().is_empty());
 
-    // Start a real export into a custom root.
+    // Start a real export into a custom root, using a title with Windows-forbidden chars.
+    let raw_title = "Test/Channel: 测试?*\"<>| 频道";
+    let expected_dir_prefix = "Test Channel 测试 频道_";
     let export_root = tmp.path().join("exports");
     let job = state
         .start_backup_export(BackupRequest {
             peer: PeerRefDto::from(channel.peer.clone()),
-            chat_title: Some(channel.title.clone()),
+            chat_title: Some(raw_title.to_string()),
             chat_username: channel.username.clone(),
             chat_type: Some("channel".into()),
             start: None,
@@ -142,6 +144,18 @@ async fn desktop_chat_backup_job_runs_completes_and_persists() {
         .expect("start backup export");
     assert_eq!(job.state, "running");
     assert!(job.output_dir.starts_with(&export_root.display().to_string()), "{}", job.output_dir);
+    let folder_name = std::path::Path::new(&job.output_dir)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("export folder name");
+    assert!(
+        folder_name.starts_with(expected_dir_prefix),
+        "sanitized folder name was {folder_name:?}"
+    );
+    assert!(
+        !folder_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']),
+        "sanitized folder name kept forbidden characters: {folder_name:?}"
+    );
 
     let finished = wait_until(20_000, || {
         let state = &state;
@@ -180,7 +194,7 @@ async fn desktop_chat_backup_job_runs_completes_and_persists() {
     let doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out_dir.join("data/export.json")).unwrap()).unwrap();
     assert_eq!(doc["schema"], "tdl-next.chat-backup");
-    assert_eq!(doc["chat"]["title"], channel.title);
+    assert_eq!(doc["chat"]["title"], raw_title);
     assert_eq!(doc["chat"]["id"], "2001");
     let messages = doc["messages"].as_array().unwrap();
     let ids: Vec<i64> = messages.iter().map(|m| m["id"].as_i64().unwrap()).collect();

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tdl_desktop_lib::state::{AuthStep, DesktopState, DownloadRequest};
+use tdl_desktop_lib::state::{AuthStep, DesktopState, DownloadRequest, TransferRecordsQuery};
 use tdl_testkit::{MockMessageSpec, MockTelegramCluster};
 
 fn request(sources: Vec<String>, dir: String) -> DownloadRequest {
@@ -104,6 +104,46 @@ async fn queue_history_and_proxy_settings_offline() {
     assert!(dest.ends_with("queue.bin"), "{dest}");
     assert!(std::path::Path::new(&dest).exists());
     assert_eq!(std::fs::read(&dest).expect("read"), payload);
+
+    // Paginated grouped records: completed history page is populated, queue groups are empty.
+    let completed_page = state
+        .list_transfer_records(TransferRecordsQuery {
+            category: Some("completed".to_string()),
+            page: Some(1),
+            page_size: Some(30),
+        })
+        .await
+        .expect("completed page");
+    assert_eq!(completed_page.category, "completed");
+    assert_eq!(completed_page.total, 1);
+    assert_eq!(completed_page.history.len(), 1);
+    assert_eq!(completed_page.history[0].final_state, "Completed");
+    assert!(completed_page.tasks.is_empty());
+    assert_eq!(completed_page.counts.completed, 1);
+    assert_eq!(completed_page.counts.failed, 0);
+    assert_eq!(completed_page.counts.active, 0);
+
+    let active_page = state
+        .list_transfer_records(TransferRecordsQuery {
+            category: Some("active".to_string()),
+            page: Some(1),
+            page_size: Some(30),
+        })
+        .await
+        .expect("active page");
+    assert_eq!(active_page.total, 0);
+    assert!(active_page.tasks.is_empty());
+
+    let failed_page = state
+        .list_transfer_records(TransferRecordsQuery {
+            category: Some("failed".to_string()),
+            page: Some(1),
+            page_size: Some(50),
+        })
+        .await
+        .expect("failed page");
+    assert_eq!(failed_page.total, 0);
+    assert!(failed_page.tasks.is_empty());
 
     // Task control input validation.
     assert!(state.resume_transfer("not-a-task-id".to_string()).await.is_err());

@@ -5,7 +5,7 @@
   A Rust rewrite inspired by <a href="https://github.com/iyear/tdl">iyear/tdl</a>: the <code>tdln</code> command line, a fullscreen terminal UI, and the installable Windows desktop client <b>TDL Next</b>.</p>
   <p><b>tdl-NEXT爱你</b> (repository <code>tdl-next-aini</code>) is a desktop-focused derivative of <a href="https://github.com/beautifulrem/tdl-next">beautifulrem/tdl-next</a>, distributed under the upstream <b>AGPL-3.0-only</b> license.</p>
   <p>
-    <img src="https://img.shields.io/badge/desktop-v1.2.0-blue?style=flat-square" alt="Desktop version: v1.2.0">
+    <img src="https://img.shields.io/badge/desktop-v1.2.1-blue?style=flat-square" alt="Desktop version: v1.2.1">
     <img src="https://img.shields.io/badge/rust-1.96%2B-orange?style=flat-square" alt="Rust 1.96+">
     <img src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square" alt="Tauri 2">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square" alt="License: AGPL-3.0-only"></a>
@@ -14,7 +14,7 @@
     <b>English</b> · <a href="README_zh.md">简体中文</a> · <a href="docs/gui/README.md">Desktop docs (Chinese)</a> · <a href="docs/README.md">Docs</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://linux.do">LINUX DO</a>
   </p>
   <a href="docs/assets/gui/desktop-chats-dark.png"><img src="docs/assets/gui/desktop-chats-dark.png" width="100%" alt="TDL Next desktop app, Chats and Media page, dark theme"></a>
-  <p><sub>TDL Next desktop v1.2.0, Chats &amp; Media page (offline demo data): chat list on the left, independently scrolling media grid on the right.</sub></p>
+  <p><sub>TDL Next desktop v1.2.1, Chats &amp; Media page (offline demo data): chat list on the left, independently scrolling media grid on the right.</sub></p>
 </div>
 
 > **Upstream credit**: Thanks to [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next), author [beautifulrem](https://github.com/beautifulrem), original [iyear/tdl](https://github.com/iyear/tdl) author [iyear](https://github.com/iyear), and core contributors [XMLHexagram](https://github.com/XMLHexagram), [lenny-ts](https://github.com/lenny-ts), [ernado](https://github.com/ernado), [EzekialSA](https://github.com/EzekialSA), [cloverzrg](https://github.com/cloverzrg) and others. See [Acknowledgements & license](#acknowledgements--license) and [NOTICE](NOTICE).
@@ -39,7 +39,7 @@ All three share the same headless core, `tdl-engine`: tasks, chunk progress, acc
 - **Filters and safe filenames.** Select by extension, MIME prefix and byte size; filename templates cannot escape the destination directory.
 - **Secrets stay out of the database.** Session keys live in the OS keychain or an `Argon2id` + `ChaCha20-Poly1305` vault, never in SQLite. The desktop app passes 64-bit peer IDs and access hashes across IPC as decimal strings so JavaScript cannot lose precision.
 
-## Desktop app TDL Next (v1.2.0)
+## Desktop app TDL Next (v1.2.1)
 
 Located in `apps/desktop/`: **Tauri 2 + React 19 + TypeScript + Vite**, with the Rust backend embedding `tdl-engine`. Ships as a per-user NSIS installer for Windows 10/11 x64 (no administrator rights required). **The desktop UI is currently in Simplified Chinese.**
 
@@ -50,7 +50,7 @@ Located in `apps/desktop/`: **Tauri 2 + React 19 + TypeScript + Vite**, with the
 | **Accounts** | QR login, phone-code login with optional two-step password, Telegram Desktop `tdata` import; switch between multi-account namespaces, log out, inspect warnings |
 | **Chats & Media** | Search and filter chats (all / private / groups / channels / forums); page through photos, videos, audio and files in recent messages; lazy-loaded thumbnails with icon fallback; cards show size, message ID, date, MIME type and caption; one-click download to the default directory; independent scrolling media pane |
 | **Downloads** | Sources from links or exported files; preview plan (destinations, sizes, skip counters); extension, MIME and size filters; template, resume, skip-same, descending order, takeout, album grouping, rewrite-extension, restart and overwrite options; a local streaming panel showing the allowlisted URL, bearer token and a copyable `mpv --http-header-fields` command |
-| **Transfers** | Active tasks and recent history (last 200); live progress, workers and rate-limit cooldown; pause / resume / cancel; throughput chart (250 ms sampling, 60 s window, gradient area chart); four summary cards |
+| **Transfers** | Active tasks and all history grouped into In progress / Failed / Completed / Canceled; a dedicated **Failed** tab with error reasons and one-click **Retry download** (resumes from checkpoints) or Cancel; page size 30 / 50 / 100 with first / previous / numbered / next / last navigation; live progress, workers and rate-limit cooldown; pause / resume / cancel; throughput chart (250 ms sampling, 60 s window, gradient area chart); four summary cards |
 | **Send** | Upload local files or folders to a chat/topic with caption, photo mode, album grouping and remove-after-upload; forward or clone messages with edit, silent, single, descending, drop-author, drop-caption and dry-run options |
 | **Backup** | Single-chat full export to HTML + structured JSON; optional time range, original-media download switch and output directory; job cards show phase progress, message/media counts, current file, failure details, with pause / resume / remove / open-folder actions |
 | **Settings** | Official appearance presets (light/dark + accent), network proxy (follow environment / direct / manual), transfer tuning (`threads` / `limit` / `pool` / AIMD), runtime information and replayable onboarding |
@@ -116,6 +116,8 @@ Every export gets a unique directory `<root>/<chat title>_<UTC timestamp>/`. The
 | Resume | Working directory `<output dir>/.tdln-export/` holds `state.json`, `messages.jsonl`, `media_index.jsonl` and `media_status.jsonl`. Pausing, quitting, rebooting or cancelling keeps the checkpoint; clicking Continue resumes from it. Re-running into the same directory is rejected unless namespace, chat, range, formats and media switch all match. A v1.1.0 single-cursor checkpoint is upgraded automatically to range scanning in v1.2.0 |
 | Parallel scan | After fetching the newest page to learn the top message ID, the remaining ID space is split into up to **6 disjoint ranges** scanned concurrently (100 messages per page). A single coordinator deduplicates, counts and writes; histories under 500 messages stay in one range |
 | Parallel media | **4 workers** download media files concurrently. Each file uses a deterministic task ID derived from namespace + output directory + message ID, so paused downloads resume their `.part` files. Backup media only consumes Telegram's `appConfig` queue slots (small/large), not the user-facing “concurrent transfers” limit |
+| Timeout retry | Telegram file-fetch timeouts (`RPC -503: Timeout caused by upload.getFile`) are treated as transient and retried chunk by chunk with backoff. A failed backup media file is retried twice more automatically (2 s / 4 s delays); anything still failing lands in **Transfers → Failed** for manual **Retry download** |
+| Folder naming | For `<chat title>_<UTC timestamp>` backup folders, Windows-forbidden and control characters become spaces, repeated spaces collapse, leading/trailing spaces and dots are trimmed, an empty title falls back to `未命名会话` (unnamed chat), and the title prefix is capped at 80 characters before the original timestamp suffix and collision counter |
 | Batched writes | `messages.jsonl` and `media_index.jsonl` use 64 KB buffered appends; logs are flushed, `sync_data`'d and `state.json` saved only every 8 pages or ~0.8 s; `media_status.jsonl` flushes every 16 records; progress events are throttled to about one per 120 ms |
 
 **Things to know**
@@ -129,7 +131,7 @@ Every export gets a unique directory `<root>/<chat title>_<UTC timestamp>/`. The
 
 ### Install the desktop app (Windows)
 
-Download the latest `TDL Next_1.2.0_x64-setup.exe` (with `SHA256SUMS.txt`) from [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest), or use a build from this repository (`apps/desktop/src-tauri/target/release/bundle/nsis/`). It is a per-user NSIS installer:
+Download the latest `TDL.Next_1.2.1_x64-setup.exe` (with `SHA256SUMS.txt`) from [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest), or use a build from this repository (`apps/desktop/src-tauri/target/release/bundle/nsis/`). It is a per-user NSIS installer:
 
 - Requires Windows 10/11 x64 and the WebView2 Runtime (built into Windows 11; the installer embeds a bootstrapper and installs it online when missing).
 - No administrator rights; installs to `%LOCALAPPDATA%\TDL Next` by default. If you choose another directory, uninstall using the `uninstall.exe` there.
@@ -138,7 +140,7 @@ Download the latest `TDL Next_1.2.0_x64-setup.exe` (with `SHA256SUMS.txt`) from 
 - Silent install / uninstall:
 
 ```powershell
-& ".\TDL Next_1.2.0_x64-setup.exe" /S
+& ".\TDL.Next_1.2.1_x64-setup.exe" /S
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
 
@@ -157,7 +159,7 @@ cd apps/desktop
 npm install
 npm run tauri dev      # dev mode: Vite + Tauri window with hot reload
 npm run tauri build    # release build + installer
-# artifact: apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.0_x64-setup.exe
+# artifact: apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.1_x64-setup.exe
 ```
 
 Frontend type check and build: `npm run build` (`tsc --noEmit && vite build`).
@@ -343,12 +345,12 @@ Representative loopback results on an Apple M4 (engine 0.2.4; the 1 GiB download
 | 4 GiB streaming download (8,192 chunks) | 3,056.2 ms (1.31 GiB/s) | — | 23.5 MiB |
 | Warm `--help` / `version` startup (`hyperfine`) | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
 
-## Known limitations (desktop v1.2.0)
+## Known limitations (desktop v1.2.1)
 
 - **UI language**: the desktop interface is Simplified Chinese only; CLI/TUI messages and these docs are in English.
-- **Backup scope**: one chat per job; batch/all-account export has no UI yet. Failed media are not retried automatically after a job completes.
+- **Backup scope**: one chat per job; batch/all-account export has no UI yet. Transient timeouts are retried automatically; media still failing stay listed under **Transfers → Failed** for manual retry or cancel and are not retried again after the job finishes.
 - **Date grouping**: HTML day separators group by UTC date; timestamps are rendered in the browser's local time zone.
-- **Resume scope**: the Transfers page can pause/resume/cancel downloads; interrupted uploads and forwards/clones must be started again (the engine can rerun the original command, matching the upstream TUI).
+- **Resume scope**: the Transfers page can pause/resume/retry/cancel downloads; interrupted or failed uploads and forwards/clones must be started again (the engine can rerun the original command, matching the upstream TUI).
 - **Connection rebuild**: saving a proxy or transfer tuning rebuilds engine connections and may interrupt active transfers; running backup jobs are paused and resumable.
 - **Installer signing**: the installer is unsigned, so SmartScreen may show an unknown-publisher warning.
 - **Credentials**: vault passphrases and exported/imported account backups are your responsibility; `TDLN_VAULT_PASSPHRASE` only applies when provided via the environment.

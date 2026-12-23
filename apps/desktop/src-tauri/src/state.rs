@@ -295,6 +295,74 @@ pub struct TransfersPayload {
     pub history: Vec<HistoryDto>,
 }
 
+/// Query for the paginated, status-grouped transfer records view.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferRecordsQuery {
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub page_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferRecordCountsDto {
+    pub active: usize,
+    pub paused: usize,
+    pub failed: usize,
+    pub completed: usize,
+    pub canceled: usize,
+}
+
+/// One page of either queue tasks (`active` / `failed`) or history (`completed` / `canceled`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferRecordsDto {
+    pub namespace: String,
+    pub category: String,
+    pub page: usize,
+    pub page_size: usize,
+    pub total: usize,
+    pub counts: TransferRecordCountsDto,
+    pub tasks: Vec<TaskDto>,
+    pub history: Vec<HistoryDto>,
+}
+
+fn task_to_dto(task: tdl_core::TransferTask) -> TaskDto {
+    TaskDto {
+        id: task.id.to_string(),
+        namespace: task.namespace.to_string(),
+        kind: enum_wire(&task.kind),
+        state: enum_wire(&task.state),
+        destination: task.destination.map(|p| p.display().to_string()),
+        total_bytes: task.media.as_ref().and_then(|m| m.size).unwrap_or(0),
+        bytes_done: task.bitmap.completed_bytes(),
+        file_name: task.media.as_ref().and_then(|m| m.file_name.clone()),
+        created_at_ms: task.created_at_ms,
+        updated_at_ms: task.updated_at_ms,
+        attempt: task.attempt,
+        last_error: task.last_error,
+        rate_limit_until_ms: task.rate_limit_until_ms,
+    }
+}
+
+fn history_to_dto(entry: tdl_storage::TransferHistoryEntry) -> HistoryDto {
+    HistoryDto {
+        id: entry.id,
+        task_id: entry.task_id.to_string(),
+        kind: enum_wire(&entry.kind),
+        final_state: enum_wire(&entry.final_state),
+        destination: entry.destination.map(|p| p.display().to_string()),
+        total_bytes: entry.total_bytes,
+        duration_ms: entry.duration_ms,
+        completed_at_ms: entry.completed_at_ms,
+        error_summary: entry.error_summary,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeTransferDto {
@@ -1674,6 +1742,141 @@ impl DesktopState {
         })
     }
 
+    /// Status-grouped, paginated transfer view: unfinished tasks are split into
+    /// `active` (running / queued / paused) and `failed`, while finished history is
+    /// paged from `transfer_history` under `completed` / `canceled`.
+    pub async fn list_transfer_records(
+        &self,
+        req: TransferRecordsQuery,
+    ) -> Result<TransferRecordsDto, String> {
+        self.ensure_ready()?;
+        let category = match req.category.as_deref().unwrap_or("active") {
+            "failed" => "failed",
+            "completed" => "completed",
+            "canceled" => "canceled",
+            _ => "active",
+        }
+        .to_string();
+        let page_size = req.page_size.unwrap_or(30).clamp(10, 100);
+        let page = req.page.unwrap_or(1).max(1);
+        let guard = self.inner.lock().await;
+        let inner = guard.as_ref().ok_or("引擎未初始化")?;
+        let storage = inner.engine.storage();
+        let namespace = &inner.namespace;
+        let tasks = storage
+            .list_unfinished_tasks(Some(namespace))
+            .await
+            .map_err(|e| map_err("读取任务队列失败", e))?;
+        let history_counts = storage
+            .query_history_counts(namespace)
+            .await
+            .map_err(|e| map_err("读取历史统计失败", e))?;
+
+        let count_of = |key: &str| -> usize {
+            usize::try_from(history_counts.get(key).copied().unwrap_or(0)).unwrap_or(0)
+        };
+        let mut counts = TransferRecordCountsDto {
+            active: 0,
+            paused: 0,
+            failed: 0,
+            completed: count_of("completed"),
+            canceled: count_of("canceled"),
+        };
+        let mut active_tasks = Vec::new();
+        let mut failed_tasks = Vec::new();
+        for task in tasks {
+            match task.state {
+                TransferState::Failed => {
+                    counts.failed += 1;
+                    failed_tasks.push(task);
+                }
+                TransferState::Paused => {
+                    counts.paused += 1;
+                    active_tasks.push(task);
+                }
+                TransferState::Queued
+                | TransferState::Resolving
+                | TransferState::Running
+                | TransferState::WaitingRateLimit => {
+                    counts.active += 1;
+                    active_tasks.push(task);
+                }
+                TransferState::Completed | TransferState::Canceled => {}
+            }
+        }
+        let offset = (page - 1).saturating_mul(page_size);
+
+        let (tasks_out, history_out, total) = match category.as_str() {
+            "failed" => {
+                failed_tasks.sort_by(|a, b| {
+                    b.updated_at_ms
+                        .cmp(&a.updated_at_ms)
+                        .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                        .then_with(|| b.id.to_string().cmp(&a.id.to_string()))
+                });
+                let total = failed_tasks.len();
+                let page_tasks = failed_tasks
+                    .into_iter()
+                    .skip(offset)
+                    .take(page_size)
+                    .map(task_to_dto)
+                    .collect();
+                (page_tasks, Vec::new(), total)
+            }
+            "completed" | "canceled" => {
+                let state = if category == "completed" {
+                    "completed"
+                } else {
+                    "canceled"
+                };
+                let total = count_of(state);
+                let entries = storage
+                    .query_history_page(namespace, state, page_size, offset)
+                    .await
+                    .map_err(|e| map_err("读取历史记录失败", e))?;
+                (
+                    Vec::new(),
+                    entries.into_iter().map(history_to_dto).collect(),
+                    total,
+                )
+            }
+            _ => {
+                let rank = |state: TransferState| match state {
+                    TransferState::Running => 0u8,
+                    TransferState::WaitingRateLimit => 1,
+                    TransferState::Resolving => 2,
+                    TransferState::Queued => 3,
+                    TransferState::Paused => 4,
+                    _ => 5,
+                };
+                active_tasks.sort_by(|a, b| {
+                    rank(a.state)
+                        .cmp(&rank(b.state))
+                        .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                        .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                });
+                let total = active_tasks.len();
+                let page_tasks = active_tasks
+                    .into_iter()
+                    .skip(offset)
+                    .take(page_size)
+                    .map(task_to_dto)
+                    .collect();
+                (page_tasks, Vec::new(), total)
+            }
+        };
+        Ok(TransferRecordsDto {
+            namespace: namespace.to_string(),
+            category,
+            page,
+            page_size,
+            total,
+            counts,
+            tasks: tasks_out,
+            history: history_out,
+        })
+    }
+
     fn parse_task_id(task_id: &str) -> Result<TransferId, String> {
         task_id
             .trim()
@@ -2596,7 +2799,7 @@ impl DesktopState {
             .map(PathBuf::from)
             .unwrap_or_else(default_export_dir);
         fs_create_dir_all(&base_dir).map_err(|e| map_err("创建导出根目录失败", e))?;
-        let safe_title = sanitize_component(&title);
+        let safe_title = sanitize_backup_title(&title);
         let stamp = backup_dir_timestamp(now_unix_secs());
         let mut candidate = base_dir.join(format!("{safe_title}_{stamp}"));
         let mut suffix = 2u32;
@@ -3010,6 +3213,42 @@ fn media_item_dto(msg: &MessageSummary, media: &tdl_protocol::MediaSummary) -> M
     }
 }
 
+/// Longest chat-title prefix used in a backup folder name. Kept short so the
+/// `_YYYYMMDD-HHMMSS` suffix and any nested export files stay well clear of
+/// Windows path limits.
+const BACKUP_TITLE_MAX_CHARS: usize = 80;
+
+/// Sanitizes a chat title for `<title>_<timestamp>` backup directories: Windows
+/// forbidden characters and control characters become spaces, whitespace runs
+/// collapse to one space, leading/trailing spaces and dots are trimmed, and the
+/// title is capped at [`BACKUP_TITLE_MAX_CHARS`] characters.
+fn sanitize_backup_title(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let invalid = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || ch.is_control();
+        let out = if invalid || ch.is_whitespace() { ' ' } else { ch };
+        if out == ' ' {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
+            }
+        } else {
+            cleaned.push(out);
+            last_space = false;
+        }
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
+    let limited: String = trimmed.chars().take(BACKUP_TITLE_MAX_CHARS).collect();
+    let final_name = limited.trim_matches(|c: char| c == ' ' || c == '.');
+    if final_name.is_empty() {
+        "未命名会话".to_string()
+    } else {
+        final_name.to_string()
+    }
+}
+
 fn sanitize_component(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -3176,4 +3415,47 @@ fn build_download_options(namespace: &Namespace, req: DownloadRequest) -> Result
         restart: req.restart,
         overwrite: req.overwrite,
     })
+}
+
+#[cfg(test)]
+mod backup_title_tests {
+    use super::{BACKUP_TITLE_MAX_CHARS, sanitize_backup_title};
+
+    #[test]
+    fn replaces_windows_forbidden_chars_with_spaces() {
+        assert_eq!(
+            sanitize_backup_title("A/B:C*D?\"E<F>G|H\\I"),
+            "A B C D E F G H I"
+        );
+        assert_eq!(
+            sanitize_backup_title("频道|名称: 第 2 期\t?*"),
+            "频道 名称 第 2 期"
+        );
+    }
+
+    #[test]
+    fn collapses_spaces_and_trims_edges() {
+        assert_eq!(sanitize_backup_title("  多个   空格  "), "多个 空格");
+        assert_eq!(sanitize_backup_title("..隐藏.目录...  "), "隐藏.目录");
+        assert_eq!(sanitize_backup_title("  名字 / 带斜杠  "), "名字 带斜杠");
+    }
+
+    #[test]
+    fn falls_back_when_nothing_remains() {
+        assert_eq!(sanitize_backup_title(""), "未命名会话");
+        assert_eq!(sanitize_backup_title(" /\\:*?\"<>|  "), "未命名会话");
+        assert_eq!(sanitize_backup_title("...  ..."), "未命名会话");
+    }
+
+    #[test]
+    fn caps_length_for_safe_directories() {
+        let long = format!("{}  /  {}", "a".repeat(90), "b".repeat(90));
+        let sanitized = sanitize_backup_title(&long);
+        assert_eq!(sanitized.chars().count(), BACKUP_TITLE_MAX_CHARS);
+        assert!(!sanitized.ends_with(' ') && !sanitized.ends_with('.'));
+        let edge = format!("{}  /  tail", "x".repeat(BACKUP_TITLE_MAX_CHARS - 1));
+        let sanitized = sanitize_backup_title(&edge);
+        assert_eq!(sanitized.chars().count(), BACKUP_TITLE_MAX_CHARS - 1);
+        assert_eq!(sanitized, "x".repeat(BACKUP_TITLE_MAX_CHARS - 1));
+    }
 }

@@ -137,6 +137,28 @@ pub(crate) fn query_list_tasks(
     }
 }
 
+fn parse_history_row(r: &Row<'_>) -> Result<TransferHistoryEntry, StorageError> {
+    Ok(TransferHistoryEntry {
+        id: r.get(0)?,
+        task_id: r
+            .get::<_, String>(1)?
+            .parse()
+            .map_err(|e| corrupt_field("transfer_history.task_id", e))?,
+        namespace: Namespace::new(&r.get::<_, String>(2)?)
+            .map_err(|e| corrupt_field("transfer_history.namespace", e))?,
+        kind: transfer_kind_from_str(&r.get::<_, String>(3)?)?,
+        final_state: transfer_state_from_str(&r.get::<_, String>(4)?)?,
+        destination: r
+            .get::<_, Option<String>>(5)?
+            .map(|value| decode_path(&value))
+            .transpose()?,
+        total_bytes: i64_to_u64(r.get(6)?, "total_bytes")?,
+        duration_ms: r.get(7)?,
+        completed_at_ms: r.get(8)?,
+        error_summary: r.get(9)?,
+    })
+}
+
 pub(crate) fn query_transfer_history(
     conn: &Connection,
     ns: &str,
@@ -150,27 +172,45 @@ pub(crate) fn query_transfer_history(
          ORDER BY completed_at_ms DESC, id DESC
          LIMIT ?2;",
     )?;
-    collect_rows(&mut stmt, params![ns, limit], |r| {
-        Ok(TransferHistoryEntry {
-            id: r.get(0)?,
-            task_id: r
-                .get::<_, String>(1)?
-                .parse()
-                .map_err(|e| corrupt_field("transfer_history.task_id", e))?,
-            namespace: Namespace::new(&r.get::<_, String>(2)?)
-                .map_err(|e| corrupt_field("transfer_history.namespace", e))?,
-            kind: transfer_kind_from_str(&r.get::<_, String>(3)?)?,
-            final_state: transfer_state_from_str(&r.get::<_, String>(4)?)?,
-            destination: r
-                .get::<_, Option<String>>(5)?
-                .map(|value| decode_path(&value))
-                .transpose()?,
-            total_bytes: i64_to_u64(r.get(6)?, "total_bytes")?,
-            duration_ms: r.get(7)?,
-            completed_at_ms: r.get(8)?,
-            error_summary: r.get(9)?,
-        })
-    })
+    collect_rows(&mut stmt, params![ns, limit], parse_history_row)
+}
+
+/// One page of transfer history filtered by final state (e.g. `completed`, `canceled`).
+pub(crate) fn query_transfer_history_page(
+    conn: &Connection,
+    ns: &str,
+    final_state: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<TransferHistoryEntry>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, task_id, namespace, kind, final_state, destination,
+                total_bytes, duration_ms, completed_at_ms, error_summary
+         FROM transfer_history
+         WHERE namespace = ?1 AND final_state = ?2
+         ORDER BY completed_at_ms DESC, id DESC
+         LIMIT ?3 OFFSET ?4;",
+    )?;
+    collect_rows(&mut stmt, params![ns, final_state, limit, offset], parse_history_row)
+}
+
+/// Counts transfer-history rows per final state for a namespace.
+pub(crate) fn query_transfer_history_counts(
+    conn: &Connection,
+    ns: &str,
+) -> Result<HashMap<String, u64>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT final_state, COUNT(*) FROM transfer_history
+         WHERE namespace = ?1 GROUP BY final_state;",
+    )?;
+    let mut rows = stmt.query(params![ns])?;
+    let mut out = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let state: String = row.get(0)?;
+        let count: i64 = row.get(1)?;
+        out.insert(state, u64::try_from(count).unwrap_or(0));
+    }
+    Ok(out)
 }
 
 pub(crate) fn query_peers(

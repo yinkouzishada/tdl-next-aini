@@ -39,6 +39,9 @@ const SCAN_WORKERS: usize = 6;
 const SCAN_CHECKPOINT_PAGES: usize = 8;
 /// Media files downloaded concurrently in the media phase.
 const MEDIA_WORKERS: usize = 4;
+/// Retries per media file after a transient download error (e.g. an RPC timeout),
+/// beyond the first attempt. Backoff is `2s * attempt` between tries.
+const MEDIA_FILE_RETRIES: usize = 2;
 /// Buffered media status lines before flushing/syncing media_status.jsonl.
 const MEDIA_STATUS_FLUSH_EVERY: usize = 16;
 
@@ -959,7 +962,23 @@ async fn run_media_worker(
                     takeout: None,
                     exempt_task_limit: true,
                 };
-                match engine.run_download(request, cancel.clone()).await {
+                let mut retries = 0usize;
+                let outcome = loop {
+                    match engine.run_download(request.clone(), cancel.clone()).await {
+                        Ok(result) => break Ok(result),
+                        Err(err) if err.is_canceled() || cancel.is_cancelled() => return Ok(()),
+                        Err(err) if err.is_retryable() && retries < MEDIA_FILE_RETRIES => {
+                            retries += 1;
+                            let delay = Duration::from_secs(2 * retries as u64);
+                            tokio::select! {
+                                () = tokio::time::sleep(delay) => {}
+                                () = cancel.cancelled() => return Ok(()),
+                            }
+                        }
+                        Err(err) => break Err(err),
+                    }
+                };
+                match outcome {
                     Ok(result) => {
                         let mut guard = shared
                             .inner
@@ -973,7 +992,6 @@ async fn run_media_worker(
                             error: None,
                         })?
                     }
-                    Err(err) if err.is_canceled() || cancel.is_cancelled() => return Ok(()),
                     Err(err) => {
                         let mut guard = shared
                             .inner

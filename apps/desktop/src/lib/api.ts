@@ -336,6 +336,27 @@ export interface TransfersPayload {
   history: HistoryDto[];
 }
 
+export type TransferCategory = "active" | "failed" | "completed" | "canceled";
+
+export interface TransferRecordCounts {
+  active: number;
+  paused: number;
+  failed: number;
+  completed: number;
+  canceled: number;
+}
+
+export interface TransferRecords {
+  namespace: string;
+  category: TransferCategory;
+  page: number;
+  pageSize: number;
+  total: number;
+  counts: TransferRecordCounts;
+  tasks: TaskDto[];
+  history: HistoryDto[];
+}
+
 export interface ResumeTransfer {
   taskId: string;
 }
@@ -408,6 +429,8 @@ export const api = {
   cancelDownload: (jobId: string) => invoke<void>("cancel_download", { jobId }),
   getDownloadJob: (jobId: string) => invoke<DownloadFinished | null>("get_download_job", { jobId }),
   listTransfers: () => invoke<TransfersPayload>("list_transfers"),
+  listTransferRecords: (req: { category: TransferCategory; page: number; pageSize: number }) =>
+    invoke<TransferRecords>("list_transfer_records", { req }),
   pauseTransfer: (taskId: string) => invoke<void>("pause_transfer", { taskId }),
   cancelTransfer: (taskId: string) => invoke<void>("cancel_transfer", { taskId }),
   resumeTransfer: (taskId: string) => invoke<ResumeTransfer>("resume_transfer", { taskId }),

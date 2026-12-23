@@ -7,8 +7,8 @@ use crate::state::{
     ChatsPayload, DesktopState, DialogDto, DownloadDefaultsDto, DownloadFinishedPayload,
     DownloadPreviewDto, DownloadRequest, ForwardFinishedPayload, ForwardRequest, MediaPageDto,
     MediaStartedDto, NetworkSettingsDto, PeerRefDto, PreparedDto, ResumeTransferDto, ServeInfoDto,
-    ServeRequest, StartDownloadDto, TdataInspectDto, TransferSettingsDto, TransfersPayload,
-    UploadFinishedPayload, UploadRequest,
+    ServeRequest, StartDownloadDto, TdataInspectDto, TransferRecordsDto, TransferRecordsQuery,
+    TransferSettingsDto, TransfersPayload, UploadFinishedPayload, UploadRequest,
 };
 
 fn emit_session_changed(app: &AppHandle) {
@@ -170,6 +170,14 @@ pub async fn get_download_job(
 #[tauri::command]
 pub async fn list_transfers(state: State<'_, DesktopState>) -> Result<TransfersPayload, String> {
     state.list_transfers().await
+}
+
+#[tauri::command]
+pub async fn list_transfer_records(
+    state: State<'_, DesktopState>,
+    req: TransferRecordsQuery,
+) -> Result<TransferRecordsDto, String> {
+    state.list_transfer_records(req).await
 }
 
 #[tauri::command]
@@ -372,6 +380,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         cancel_download,
         get_download_job,
         list_transfers,
+        list_transfer_records,
         pause_transfer,
         cancel_transfer,
         resume_transfer,

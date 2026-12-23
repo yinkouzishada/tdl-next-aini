@@ -11,7 +11,7 @@ use crate::models::{
 };
 use crate::queries::{
     TaskFilter, load_bitmap_row, load_task_row, query_list_tasks, query_tasks_by_ids,
-    query_transfer_history,
+    query_transfer_history, query_transfer_history_counts, query_transfer_history_page,
 };
 use crate::writer::{
     ChunkDoneUpdate, OverlayEntry, WriteCommand, claim_task_running_tx, reset_bitmap_tx,
@@ -512,6 +512,38 @@ impl StorageHandle {
         self.inner
             .read_pool
             .query(move |conn| query_transfer_history(conn, &ns_str, limit_i64))
+            .await
+    }
+
+    /// Queries one page of transfer history entries filtered by final state.
+    pub async fn query_history_page(
+        &self,
+        namespace: &Namespace,
+        final_state: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TransferHistoryEntry>, StorageError> {
+        let ns_str = namespace.to_string();
+        let state = final_state.to_string();
+        let limit_i64 = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        self.inner
+            .read_pool
+            .query(move |conn| {
+                query_transfer_history_page(conn, &ns_str, &state, limit_i64, offset_i64)
+            })
+            .await
+    }
+
+    /// Counts transfer history entries per `final_state` for a namespace.
+    pub async fn query_history_counts(
+        &self,
+        namespace: &Namespace,
+    ) -> Result<HashMap<String, u64>, StorageError> {
+        let ns_str = namespace.to_string();
+        self.inner
+            .read_pool
+            .query(move |conn| query_transfer_history_counts(conn, &ns_str))
             .await
     }
 }

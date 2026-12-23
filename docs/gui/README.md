@@ -2,7 +2,7 @@
 
 基于方案 A：**Tauri 2 + 进程内嵌 `tdl-engine`**。上游 `tdl-next` v0.2.4 作为代码基底，桌面端作为第四个前端接入无头引擎。
 
-当前版本 **v1.2.0**（里程碑 M0–M4 全部完成；v1.0.1 修复 64 位 peer 精度；v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示；v1.1.0 新增单会话全量备份导出 HTML/JSON；v1.2.0 备份扫描/媒体并行提速、会话页独立滚动与可拖拽侧边栏、官方外观预设）。
+当前版本 **v1.2.1**（里程碑 M0–M4 全部完成；v1.0.1 修复 64 位 peer 精度；v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示；v1.1.0 新增单会话全量备份导出 HTML/JSON；v1.2.0 备份扫描/媒体并行提速、会话页独立滚动与可拖拽侧边栏、官方外观预设；v1.2.1 备份目录命名清理、大文件超时自动重试、传输记录分组分页与失败重试）。
 
 ## 目录
 
@@ -40,8 +40,8 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| 版本 | `1.2.0` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
-| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.0_x64-setup.exe` |
+| 版本 | `1.2.1` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
+| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.1_x64-setup.exe` |
 | 安装模式 | `currentUser` | 默认安装到 `%LOCALAPPDATA%\TDL Next`，**无需管理员权限**，注册表写在 HKCU |
 | 语言 | `SimpChinese`、`English` | 按系统语言自动选择，不弹语言选择框 |
 | 压缩 | `lzma` | 安装包体积最小 |
@@ -67,7 +67,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 ```powershell
 # 静默安装到默认目录（当前用户）
-& "TDL Next_1.2.0_x64-setup.exe" /S
+& "TDL Next_1.2.1_x64-setup.exe" /S
 # 静默卸载
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
@@ -227,6 +227,30 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 - 引擎离线测试：`cargo test -p tdl-engine --test integration chat_backup` 4 条通过（新增 620 条消息 + 起始时间截断的并行区间扫描完整性与无重复测试）；`pool::tests::queue_only_slot_ignores_global_task_limit` 通过；桌面 `cargo test --test m4_backup_flow` 通过。
 - 前端预览验证（构建产物 + mock Tauri IPC + 无头 Edge CDP）：会话页外层滚动溢出 0、右栏 `.media-scroll` 独立滚动（scrollTop 0→520，外层保持 0）；侧边栏拖拽 152–302px，窄侧边栏时媒体网格 2→3 列；8 个预设与 8 个强调色切换正常（深色/浅色/紫/橙/青主题截图核对）。
+
+## v1.2.1：备份命名清理 · 大文件超时重试 · 传输记录分组分页
+
+**备份目录命名（`apps/desktop/src-tauri/src/state.rs`）**
+
+- `start_backup_export` 不再用旧 `sanitize_component`（只处理 `/ \` 和控制字符）拼备份目录，新增 `sanitize_backup_title`：`<>:"/\|?*`、控制字符与空白统一替换/折叠为单个空格，去掉首尾空格与点，空名回退「未命名会话」，会话名部分截断到 80 字符；后缀 `_<YYYYMMDD-HHMMSS>` 与重名 `_2`、`_3` 规则不变。示例：`A/B:C*D?"E<F>G|H` → `A B C D E F G H_20261223-123456`。
+- 只影响新任务；运行/暂停中的任务继续使用记录的 `outputDir`，不重命名进行中的目录。下载页普通文件名仍走原 `sanitize_component`。
+
+**大文件超时重试（`tdl-protocol` / `tdl-engine`）**
+
+- 根因（现场只读排查）：2.34 GiB 的 `代理软件合集.zip` 备份下载在约 795 秒后失败，错误为 `rpc error -503: Timeout caused by upload.getFile`；同一错误也出现在历史 epub 下载。原实现把 `-503` 归类为 `ProtocolViolation`，分块请求一次超时即失败任务。
+- `ProtocolError::from_rpc_error` 现在将 code `503` / `-503` 且消息含 `Timeout caused by upload.getFile` 的错误映射为 `TransientDisconnect`，由 `fetch_chunk_resilient` 按现有 `max_chunk_retries`（默认 5）与 50ms 起指数退避重试分块；其它 `-503` 消息仍保持 `ProtocolViolation`。
+- 备份媒体 worker 对 `err.is_retryable()` 的失败再做最多 2 次文件级重试（间隔 2s、4s，可被取消打断），之后才记为 `failed`；失败任务进入传输页「失败」分组，可手动重试。
+
+**传输队列与历史（`tdl-storage` / `tdl-engine` / 桌面端）**
+
+- 存储层：`queries.rs` 增加 `query_transfer_history_page(namespace, final_state, limit, offset)` 与 `query_transfer_history_counts(namespace)`；`StorageHandle` 增加 `query_history_page` / `query_history_counts`，历史不再只取最近 200 条。
+- 桌面命令：新增 `list_transfer_records(req: { category, page, pageSize })`，返回 `namespace/category/page/pageSize/total/counts/tasks/history`；`counts = { active, paused, failed, completed, canceled }`。`active` 汇总排队/解析/运行/限速等待/已暂停未完成任务（按 Running→WaitingRateLimit→Resolving→Queued→Paused 排序），`failed` 为 `state=failed` 任务（按更新时间倒序），`completed`/`canceled` 从历史表按 `completed_at_ms DESC, id DESC` 分页；每页大小限制 10–100。旧 `list_transfers` 保留兼容。
+- 前端「传输」页：吞吐曲线与统计卡保留；原「队列 + 历史」两个区块合并为「传输记录」面板，顶部 4 个状态页签（进行中 / 失败 / 已完成 / 已取消，带数量；失败非零时红色高亮），支持每页 30 / 50 / 100 条与首页 / 上一页 / 页码 / 下一页 / 末页翻页，以及跳页时自动校正越界页。失败分组对每个下载任务显示失败原因并突出「重试下载」/「取消」按钮；进行中分组支持暂停 / 恢复 / 取消；已完成与已取消按历史表格分页展示。实时 `engine://event` 继续合并进当前页运行任务并节流刷新页签计数与列表。
+
+**验证**
+
+- 新增测试：`backup_title_tests`（非法字符→空格、空格折叠与首尾点/空格裁剪、空名回退、80 字符截断与截断后不留尾随空格）4 条通过；`m4_backup_flow` 使用带非法字符的标题验证目录名已清理且导出完成；`m2_queue_proxy` 验证 `list_transfer_records` 的已完成分页与进行中/失败空分组；`tdl-protocol` 新增 `upload_getfile_timeout_503_is_transient`；`tdl-engine` 新增 `chat_backup_retries_upload_getfile_timeout`（Mock 注入首次 `-503 Timeout`，验证自动重试后媒体完整落盘）。`cargo test -p tdl-engine --test integration chat_backup` 5 条通过。
+- 前端构建（`npm run build`）通过；预览页（构建产物 + mock IPC + 无头 Edge CDP）核对：4 个分组页签数量 3/3/3200/12、失败分组 3 条均显示失败原因与重试按钮、已完成每页 30 → 50、第 2 页与末页（第 64/64 页）翻页正常、分页条无横向溢出。
 
 ## 测试
 

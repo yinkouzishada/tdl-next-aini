@@ -5,7 +5,7 @@
   基于 <a href="https://github.com/iyear/tdl">iyear/tdl</a> 的思路用 Rust 重写：<code>tdln</code> 命令行、全屏终端界面，以及可安装的 Windows 桌面客户端 <b>TDL Next</b>。</p>
   <p>本项目 <b>tdl-NEXT爱你</b>（仓库名 <code>tdl-next-aini</code>）是 <a href="https://github.com/beautifulrem/tdl-next">beautifulrem/tdl-next</a> 的桌面端衍生项目，沿用上游 <b>AGPL-3.0-only</b> 许可证。</p>
   <p>
-    <img src="https://img.shields.io/badge/desktop-v1.2.0-blue?style=flat-square" alt="桌面端版本：v1.2.0">
+    <img src="https://img.shields.io/badge/desktop-v1.2.1-blue?style=flat-square" alt="桌面端版本：v1.2.1">
     <img src="https://img.shields.io/badge/rust-1.96%2B-orange?style=flat-square" alt="Rust 1.96+">
     <img src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square" alt="Tauri 2">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square" alt="许可证：AGPL-3.0-only"></a>
@@ -14,7 +14,7 @@
     <a href="README.md">English</a> · <b>简体中文</b> · <a href="docs/gui/README.md">桌面端文档</a> · <a href="docs/zh/README.md">文档</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="https://linux.do">LINUX DO</a>
   </p>
   <a href="docs/assets/gui/desktop-chats-dark.png"><img src="docs/assets/gui/desktop-chats-dark.png" width="100%" alt="TDL Next 桌面端「会话与媒体」页（深色主题）"></a>
-  <p><sub>TDL Next 桌面端 v1.2.0「会话与媒体」页（离线演示数据）：左侧会话列表，右侧媒体网格独立滚动。</sub></p>
+  <p><sub>TDL Next 桌面端 v1.2.1「会话与媒体」页（离线演示数据）：左侧会话列表，右侧媒体网格独立滚动。</sub></p>
 </div>
 
 > **鸣谢上游**：感谢 [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next) 项目、作者 [beautifulrem](https://github.com/beautifulrem)、原始 [iyear/tdl](https://github.com/iyear/tdl) 作者 [iyear](https://github.com/iyear)，以及核心贡献者 [XMLHexagram](https://github.com/XMLHexagram)、[lenny-ts](https://github.com/lenny-ts)、[ernado](https://github.com/ernado)、[EzekialSA](https://github.com/EzekialSA)、[cloverzrg](https://github.com/cloverzrg) 等。详见文末「[致谢与许可](#致谢与许可)」与 [NOTICE](NOTICE)。
@@ -39,7 +39,7 @@
 - **过滤与安全命名**：按扩展名、MIME 前缀、字节大小筛选；文件名模板不会越出目标目录。
 - **密钥不进数据库**：会话密钥保存在系统钥匙串或 `Argon2id` + `ChaCha20-Poly1305` 加密保险库中，不写入 SQLite；桌面端跨 IPC 用十进制字符串传递 64 位 peer ID / access hash，避免 JavaScript 精度丢失。
 
-## 桌面端 TDL Next（v1.2.0）
+## 桌面端 TDL Next（v1.2.1）
 
 位于 `apps/desktop/`：**Tauri 2 + React 19 + TypeScript + Vite**，Rust 后端嵌入 `tdl-engine`。提供 Windows 10/11 x64 安装包（NSIS，按当前用户安装，无需管理员权限）。界面语言为简体中文。
 
@@ -50,7 +50,7 @@
 | **账号** | 二维码登录、手机验证码 + 两步验证密码、导入 Telegram Desktop `tdata`；多账号命名空间切换、退出当前账号、登录状态与警告 |
 | **会话与媒体** | 会话搜索与类型筛选（全部 / 私聊 / 群组 / 频道 / 论坛）；分页读取最近消息中的图片、视频、音频与文件；懒加载缩略图（图片 / 视频封面，失败回退图标）；卡片显示大小、消息 ID、时间、MIME 与说明；一键下载到默认目录；右侧媒体区独立滚动 |
 | **下载** | 链接或导出文件作为来源；预览计划（目标路径 / 大小 / 跳过统计）；扩展名、MIME、大小过滤；模板、断点续传、跳过同名、降序、takeout、相册分组、重写扩展名、重启、覆盖等选项；顶部「本地推流播放」面板（地址、令牌、媒体 URL、`mpv --http-header-fields` 命令一键复制） |
-| **传输** | 活动任务与最近历史（200 条）；实时进度、worker、限速冷却倒计时；暂停 / 恢复 / 取消；吞吐量曲线（250 ms 采样，60 秒窗口，渐变面积图）；四格统计 |
+| **传输** | 活动任务与全部历史按「进行中 / 失败 / 已完成 / 已取消」分组；**失败任务单独成页**并显示失败原因，可一键「重试下载」续传或取消；每页 30 / 50 / 100 条可选、首页 / 上一页 / 页码 / 下一页 / 末页翻页；实时进度、worker、限速冷却倒计时；暂停 / 恢复 / 取消；吞吐量曲线（250 ms 采样，60 秒窗口，渐变面积图）；四格统计 |
 | **发送** | 上传本地文件（目录/文件、目标会话/话题、说明文字、相册分组、`--photo`、完成后删除等）；转发 / 克隆消息（编辑文字、静默、单条、降序、去作者、去说明、dry-run 预览） |
 | **备份** | 单会话全量导出 HTML + 结构化 JSON；可选时间范围、媒体原文件开关、输出目录；任务卡片显示阶段进度、消息/媒体统计、当前文件、失败明细，支持暂停 / 继续 / 移除 / 打开目录 |
 | **设置** | 官方外观预设（深浅 + 主题色）、网络代理（跟随环境 / 直连 / 手动）、传输调优（`threads` / `limit` / `pool` / AIMD）、运行信息、重新打开新手引导 |
@@ -116,6 +116,8 @@
 | 断点续传 | 工作目录 `<输出目录>/.tdln-export/` 保存 `state.json`、`messages.jsonl`、`media_index.jsonl`、`media_status.jsonl`。暂停、退出应用、重启电脑或取消后，点「继续」从检查点恢复；同目录重跑若账号/会话/起止时间/格式/媒体开关不一致会被拒绝并提示更换目录。v1.1.0 的单游标检查点在 v1.2.0 继续时会自动升级为多区间扫描 |
 | 扫描并行 | 先取最新一页确定消息 ID 上限，把剩余 ID 空间切成最多 **6 个互不重叠区间**，6 个 worker 并发拉取每页 100 条；协调器统一去重、计数并落盘。消息数 < 500 时保持单区间 |
 | 媒体并行 | **4 个 worker** 并发下载媒体文件；每个文件使用「命名空间 + 输出目录 + 消息 ID」派生的固定任务 ID，暂停后可继续续传。备份媒体只占用 Telegram `appConfig` 的小/大文件队列名额，不占用设置页「同时传输任务」的全局名额 |
+| 超时重试 | 引擎把 Telegram 文件请求超时（RPC `-503: Timeout caused by upload.getFile`）识别为可恢复错误，按退避自动重试分块；备份任务失败的文件也会自动重试 2 次（间隔 2s / 4s）。仍失败的文件进入「传输 → 失败」列表，可手动「重试下载」 |
+| 目录命名 | 备份目录 `<会话名>_<UTC时间戳>` 的会话名会自动清理：Windows 禁用字符与控制字符替换为空格，连续空格合并、首尾空格和点去除，空名回退「未命名会话」，最长 80 字符，再拼接原有时间后缀与重名序号 |
 | 批量写入 | `messages.jsonl` / `media_index.jsonl` 使用 64KB 缓冲追加；每 8 页或约 0.8 秒才刷盘 + `sync_data` + 写一次 `state.json`；`media_status.jsonl` 每 16 条批量落盘；进度事件约 120ms 最多推送一次 |
 
 **使用时注意**
@@ -129,7 +131,7 @@
 
 ### 安装桌面端（Windows）
 
-从 [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest) 下载最新的 `TDL Next_1.2.0_x64-setup.exe`（附 `SHA256SUMS.txt` 校验文件），也可以使用本仓库构建的安装包（`apps/desktop/src-tauri/target/release/bundle/nsis/`）。安装器为按当前用户的 NSIS 安装包：
+从 [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest) 下载最新的 `TDL.Next_1.2.1_x64-setup.exe`（附 `SHA256SUMS.txt` 校验文件），也可以使用本仓库构建的安装包（`apps/desktop/src-tauri/target/release/bundle/nsis/`）。安装器为按当前用户的 NSIS 安装包：
 
 - 需要 Windows 10/11 x64 与 WebView2 Runtime（Windows 11 自带；安装包内嵌引导程序，缺失时自动联网安装）。
 - 无需管理员权限，默认安装到 `%LOCALAPPDATA%\TDL Next`；如安装时改到其他目录，卸载时使用该目录下的 `uninstall.exe`。
@@ -138,7 +140,7 @@
 - 静默安装 / 卸载：
 
 ```powershell
-& ".\TDL Next_1.2.0_x64-setup.exe" /S
+& ".\TDL.Next_1.2.1_x64-setup.exe" /S
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
 
@@ -157,7 +159,7 @@ cd apps/desktop
 npm install
 npm run tauri dev      # 开发模式：Vite + Tauri 窗口热更新
 npm run tauri build    # 发布构建并生成安装包
-# 产物：apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.0_x64-setup.exe
+# 产物：apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.1_x64-setup.exe
 ```
 
 前端类型检查与构建：`npm run build`（`tsc --noEmit && vite build`）。
@@ -343,12 +345,12 @@ cd ../.. && npm run build
 | 4 GiB 流式下载（8,192 个分块） | 3,056.2 ms（1.31 GiB/s） | — | 23.5 MiB |
 | 热启动 `--help` / `version`（`hyperfine`） | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
 
-## 已知限制（桌面端 v1.2.0）
+## 已知限制（桌面端 v1.2.1）
 
 - **界面语言**：桌面端界面当前仅提供简体中文；CLI/TUI 文档与报错为英文。
-- **备份导出范围**：每次仅导出单个会话；批量/全账号导出尚未提供界面（后端结构与选项已预留）。导出完成后失败媒体不自动重试。
+- **备份导出范围**：每次仅导出单个会话；批量/全账号导出尚未提供界面（后端结构与选项已预留）。瞬时超时已自动重试；仍失败的媒体会进入「传输 → 失败」列表，可继续重试或取消，不会在导出完成后自动重复重试。
 - **时间分组**：HTML 日期分隔按 UTC 日期分组，时间戳在浏览器中转换为本机时区显示。
-- **续传范围**：桌面端「传输」页的暂停/恢复/取消针对下载任务；上传与转发/克隆在中断后需要重新发起（引擎侧支持按原命令续跑，与上游 TUI 行为一致）。
+- **续传范围**：桌面端「传输」页的暂停/恢复/重试/取消针对下载任务；上传与转发/克隆在中断或失败后需要重新发起（引擎侧支持按原命令续跑，与上游 TUI 行为一致）。
 - **重建连接**：修改代理或传输调优会重建引擎连接，可能打断活动传输；运行中的备份任务会暂停并可继续。
 - **安装包签名**：未配置代码签名，SmartScreen 可能提示未知发布者。
 - **凭据与数据**：远程导出（备份/恢复账号）与保险库口令由用户自行保管；`TDLN_VAULT_PASSPHRASE` 仅在以环境变量提供时生效。
