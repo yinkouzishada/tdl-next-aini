@@ -385,3 +385,5 @@ English documentation: [docs/README.md](docs/README.md)。
 本项目新增的桌面端（`apps/desktop/`）、文档、测试与其它改动同样以 [AGPL-3.0-only](LICENSE) 发布；对外分发衍生作品须同样开源并保留版权与许可声明。
 
 感谢 [LINUX DO](https://linux.do) 社区的支持。
+
+最后，我的网络环境以及账号让我没法很好地测试上传下载速度是否很 OK，大家使用的时候有问题记得提交 issues,我有能力就改，没能力拜托大家加油
