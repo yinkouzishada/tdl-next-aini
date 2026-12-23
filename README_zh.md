@@ -164,6 +164,8 @@ npm run tauri build    # 发布构建并生成安装包
 
 ### 安装 CLI / TUI
 
+> 说明：CLI/TUI 的发布脚本、npm 包与 GHCR 镜像目前仍由上游 `beautifulrem/tdl-next` 发布；桌面端安装包由本仓库源码构建（`npm run tauri build`），本仓库暂未发布 GitHub Releases。
+
 ```sh
 # macOS 与 Linux（按发布校验和核对 SHA-256，无需 root）
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh

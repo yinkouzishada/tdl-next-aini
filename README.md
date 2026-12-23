@@ -164,6 +164,8 @@ Frontend type check and build: `npm run build` (`tsc --noEmit && vite build`).
 
 ### Install the CLI / TUI
 
+> Note: CLI/TUI release scripts, the npm package and the GHCR image are still published by the upstream `beautifulrem/tdl-next` project. The desktop installer is built from this repository (`npm run tauri build`); this repository does not publish GitHub Releases yet.
+
 ```sh
 # macOS and Linux (checks SHA-256 against the release checksums; no root needed)
 curl -fsSL https://raw.githubusercontent.com/beautifulrem/tdl-next/main/scripts/install.sh | sh
