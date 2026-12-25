@@ -37,8 +37,6 @@ const WORK_DIR_NAME: &str = ".tdln-export";
 const SCAN_WORKERS: usize = 6;
 /// Number of pages between durable checkpoints (log fsync + state.json).
 const SCAN_CHECKPOINT_PAGES: usize = 8;
-/// Media files downloaded concurrently in the media phase.
-const MEDIA_WORKERS: usize = 4;
 /// Retries per media file after a transient download error (e.g. an RPC timeout),
 /// beyond the first attempt. Backoff is `2s * attempt` between tries.
 const MEDIA_FILE_RETRIES: usize = 2;
@@ -69,6 +67,8 @@ pub struct ChatBackupOptions {
     pub max_media_bytes: Option<u64>,
     /// App version shown in generated HTML/manifest (falls back to engine version).
     pub app_version: Option<String>,
+    /// Media files downloaded concurrently in the media phase (1–64).
+    pub media_workers: usize,
 }
 
 /// Progress snapshot pushed on every scan page / media file.
@@ -1014,8 +1014,13 @@ async fn run_media_worker(
     }
 }
 
-/// Downloads all pending media files with a small worker pool. Engine-side limits
-/// (`app.limit`, per-file chunk concurrency) still apply underneath.
+/// Clamps the requested backup media workers to `1..=64` and to the number of files.
+fn media_worker_count(requested: usize, media_total: usize) -> usize {
+    requested.clamp(1, 64).min(media_total).max(1)
+}
+
+/// Downloads all pending media files with a worker pool sized by `opts.media_workers`;
+/// per-file chunk concurrency still applies underneath.
 #[allow(clippy::too_many_arguments)]
 async fn download_media_parallel(
     engine: &EngineHandle,
@@ -1066,7 +1071,7 @@ async fn download_media_parallel(
         }),
     });
 
-    let workers = MEDIA_WORKERS.min(media_total).max(1);
+    let workers = media_worker_count(opts.media_workers, media_total);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<MediaSnapshot>(256);
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -1464,4 +1469,17 @@ pub(super) fn format_utc(unix: i64) -> String {
 pub(super) fn format_utc_date(unix: i64) -> String {
     let (y, mo, d, _, _, _) = utc_parts(unix);
     format!("{y:04}-{mo:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::media_worker_count;
+
+    #[test]
+    fn backup_media_worker_count_is_bounded() {
+        assert_eq!(media_worker_count(10, 100), 10);
+        assert_eq!(media_worker_count(10, 3), 3);
+        assert_eq!(media_worker_count(0, 5), 1);
+        assert_eq!(media_worker_count(999, 500), 64);
+    }
 }

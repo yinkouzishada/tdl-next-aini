@@ -119,7 +119,7 @@ impl Drop for DynamicGatePermit {
 #[derive(Debug)]
 pub struct TaskSlotPermit {
     _global: Option<OwnedSemaphorePermit>,
-    _queue: DynamicGatePermit,
+    _queue: Option<DynamicGatePermit>,
 }
 
 /// Coordinates hierarchical task limits, `appConfig` queue gates, per-DC rate limits,
@@ -135,6 +135,9 @@ pub struct DcPoolCoordinator {
     app_hints: RwLock<AppConfigHints>,
     hints_once: OnceCell<()>,
     bus: EngineEventBus,
+    /// Whether the `appConfig` small/large queue gates are enforced. When false the
+    /// user-facing `limit` (and the backup worker count) are the only task caps.
+    obey_app_config_queue: bool,
 }
 
 impl std::fmt::Debug for DcPoolCoordinator {
@@ -170,6 +173,7 @@ impl DcPoolCoordinator {
             app_hints: RwLock::new(default_hints),
             hints_once: OnceCell::new(),
             bus,
+            obey_app_config_queue: config.obey_app_config_queue,
         }
     }
 
@@ -250,14 +254,18 @@ impl DcPoolCoordinator {
         total_bytes: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<TaskSlotPermit, EngineError> {
-        self.ensure_queue_hints(cancel).await?;
-        let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
-        let gate = if is_large {
-            &self.large_queue_gate
+        let queue_permit = if self.obey_app_config_queue {
+            self.ensure_queue_hints(cancel).await?;
+            let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
+            let gate = if is_large {
+                &self.large_queue_gate
+            } else {
+                &self.small_queue_gate
+            };
+            Some(gate.acquire(cancel).await?)
         } else {
-            &self.small_queue_gate
+            None
         };
-        let queue_permit = gate.acquire(cancel).await?;
 
         let global_fut = Arc::clone(&self.global_task_sem).acquire_owned();
         let global_permit = tokio::select! {
@@ -279,6 +287,12 @@ impl DcPoolCoordinator {
         total_bytes: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<TaskSlotPermit, EngineError> {
+        if !self.obey_app_config_queue {
+            return Ok(TaskSlotPermit {
+                _global: None,
+                _queue: None,
+            });
+        }
         self.ensure_queue_hints(cancel).await?;
         let is_large = total_bytes.is_some_and(|sz| sz > BIG_FILE_THRESHOLD);
         let gate = if is_large {
@@ -289,7 +303,7 @@ impl DcPoolCoordinator {
         let queue_permit = gate.acquire(cancel).await?;
         Ok(TaskSlotPermit {
             _global: None,
-            _queue: queue_permit,
+            _queue: Some(queue_permit),
         })
     }
 
@@ -343,12 +357,23 @@ impl DcPoolCoordinator {
         Ok(res)
     }
 
-    /// Returns current queue limits (`(small_limit, large_limit)`).
+    /// Returns current queue limits (`(small_limit, large_limit)`). When the
+    /// `appConfig` gates are disabled the batch scheduler is bounded only by the
+    /// global task limit, so both classes report an unbounded queue allowance.
     pub fn queue_limits(&self) -> (usize, usize) {
+        if !self.obey_app_config_queue {
+            return (usize::MAX, usize::MAX);
+        }
         (
             self.small_queue_gate.current_limit(),
             self.large_queue_gate.current_limit(),
         )
+    }
+
+    /// Returns the last fetched Telegram `appConfig` small/large queue suggestions
+    /// (defaults 5 / 2 before the first successful refresh).
+    pub async fn app_config_hints(&self) -> AppConfigHints {
+        *self.app_hints.read().await
     }
 
     /// Returns live DC pool metrics combined with active rate-limit cooldowns.
@@ -627,6 +652,44 @@ mod tests {
         drop(bypass);
         drop(held);
         assert_eq!(pool.global_task_sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn user_limit_overrides_app_config_queue_caps_when_obey_disabled() {
+        let backend = Arc::new(tdl_testkit::InMemBackend::new(0));
+        let mut config = EngineConfig::default();
+        config.app.limit = 15;
+        config.obey_app_config_queue = false;
+        let pool = DcPoolCoordinator::new(
+            &config,
+            backend.clone(),
+            backend,
+            EngineEventBus::new(16, Duration::ZERO),
+        );
+        let cancel = CancelToken::new();
+        let mut permits = Vec::new();
+        for _ in 0..15 {
+            permits.push(
+                pool.acquire_task_slot(Some(BIG_FILE_THRESHOLD + 1), &cancel)
+                    .await
+                    .expect("all 15 large-file slots should be available"),
+            );
+        }
+        assert_eq!(pool.global_task_sem.available_permits(), 0);
+        assert_eq!(pool.queue_limits(), (usize::MAX, usize::MAX));
+
+        // The 16th task waits on the configured limit, not on appConfig's large queue (2).
+        let extra = pool.acquire_task_slot(Some(BIG_FILE_THRESHOLD + 1), &cancel);
+        tokio::pin!(extra);
+        assert!(poll_once(extra.as_mut()).is_pending());
+
+        // Backup queue-only slots bypass both the queue gate and the global limit.
+        let backup = pool
+            .acquire_queue_slot_only(Some(BIG_FILE_THRESHOLD + 1), &cancel)
+            .await
+            .expect("backup slot");
+        drop(backup);
+        drop(permits);
     }
 
     #[tokio::test]

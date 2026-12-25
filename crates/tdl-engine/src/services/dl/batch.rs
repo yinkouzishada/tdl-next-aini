@@ -128,7 +128,7 @@ pub(super) async fn run_download_batch(
                 .is_some_and(|size| size > tdl_core::BIG_FILE_THRESHOLD);
         queues[usize::from(large)].push_back((index, item));
     }
-    if queues.iter().all(|q| !q.is_empty()) {
+    if engine.config().obey_app_config_queue && queues.iter().all(|q| !q.is_empty()) {
         engine.pool().ensure_queue_hints(cancel).await?;
     }
     // Stops the items still running when the batch is canceled, without canceling the caller.

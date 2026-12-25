@@ -2,7 +2,7 @@
 
 基于方案 A：**Tauri 2 + 进程内嵌 `tdl-engine`**。上游 `tdl-next` v0.2.4 作为代码基底，桌面端作为第四个前端接入无头引擎。
 
-当前版本 **v1.2.1**（里程碑 M0–M4 全部完成；v1.0.1 修复 64 位 peer 精度；v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示；v1.1.0 新增单会话全量备份导出 HTML/JSON；v1.2.0 备份扫描/媒体并行提速、会话页独立滚动与可拖拽侧边栏、官方外观预设；v1.2.1 备份目录命名清理、大文件超时自动重试、传输记录分组分页与失败重试）。
+当前版本 **v1.3.0**（里程碑 M0–M4 全部完成；v1.0.1 修复 64 位 peer 精度；v1.0.2 新增媒体缩略图、传输调优与裸频道链接提示；v1.1.0 新增单会话全量备份导出 HTML/JSON；v1.2.0 备份扫描/媒体并行提速、会话页独立滚动与可拖拽侧边栏、官方外观预设；v1.2.1 备份目录命名清理、大文件超时自动重试、传输记录分组分页与失败重试；v1.3.0 下载并发可调、用户设置优先、备份并发可调、自动连接池与三档预设，失败任务一键全部重试并排队）。
 
 ## 目录
 
@@ -40,8 +40,8 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| 版本 | `1.2.1` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
-| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.1_x64-setup.exe` |
+| 版本 | `1.3.0` | 与 `src-tauri/Cargo.toml`、`package.json` 保持一致 |
+| 安装包 | NSIS（`.exe`） | 输出到 `apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.3.0_x64-setup.exe` |
 | 安装模式 | `currentUser` | 默认安装到 `%LOCALAPPDATA%\TDL Next`，**无需管理员权限**，注册表写在 HKCU |
 | 语言 | `SimpChinese`、`English` | 按系统语言自动选择，不弹语言选择框 |
 | 压缩 | `lzma` | 安装包体积最小 |
@@ -67,7 +67,7 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 ```powershell
 # 静默安装到默认目录（当前用户）
-& "TDL Next_1.2.1_x64-setup.exe" /S
+& "TDL Next_1.3.0_x64-setup.exe" /S
 # 静默卸载
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
@@ -251,6 +251,35 @@ npm run tauri build   # 发布构建并生成 NSIS 安装包
 
 - 新增测试：`backup_title_tests`（非法字符→空格、空格折叠与首尾点/空格裁剪、空名回退、80 字符截断与截断后不留尾随空格）4 条通过；`m4_backup_flow` 使用带非法字符的标题验证目录名已清理且导出完成；`m2_queue_proxy` 验证 `list_transfer_records` 的已完成分页与进行中/失败空分组；`tdl-protocol` 新增 `upload_getfile_timeout_503_is_transient`；`tdl-engine` 新增 `chat_backup_retries_upload_getfile_timeout`（Mock 注入首次 `-503 Timeout`，验证自动重试后媒体完整落盘）。`cargo test -p tdl-engine --test integration chat_backup` 5 条通过。
 - 前端构建（`npm run build`）通过；预览页（构建产物 + mock IPC + 无头 Edge CDP）核对：4 个分组页签数量 3/3/3200/12、失败分组 3 条均显示失败原因与重试按钮、已完成每页 30 → 50、第 2 页与末页（第 64/64 页）翻页正常、分页条无横向溢出。
+
+## v1.3.0：下载并发可调 · 失败任务一键排队重试
+
+**目标**：把此前限制下载速度的内部上限全部改为可调项，让单账号在代理/宽带允许时跑满线路（几十 MB/s 量级），并让失败任务可一键重新排队。
+
+**引擎与协议**
+
+- `EngineConfig` 新增 `obey_app_config_queue`（默认 `true` 保持 CLI 行为；桌面端按设置传入）。关闭时 `DcPoolCoordinator::acquire_task_slot` 跳过 `appConfig` 的 small/large 动态门限（`TaskSlotPermit._queue` 改为 `Option`），`acquire_queue_slot_only` 直接放行，`queue_limits()` 返回无界；全局 `limit` 与 `FLOOD_WAIT` / `FLOOD_PREMIUM_WAIT` 冷却、分块重试、503 超时重试保持不变。开启时恢复旧行为。新增 `app_config_hints()` / `EngineHandle::app_config_hint_limits()` 供界面显示 Telegram 当前建议值（默认 5 / 2）。
+- `ChatBackupOptions` 新增 `media_workers: usize`（1–64，`media_worker_count` 夹取且不超过媒体总数），取代硬编码 `MEDIA_WORKERS = 4`；桌面端从设置计算并传入，暂停/继续沿用当前并发。备份媒体仍不占用普通下载 `limit` 名额。
+- **分块大小保持 512 KiB**：调查后确认上游 `grammers-mtproto 0.12.0` 的 `Message::MAX_BODY_SIZE = 1_044_368`，1 MiB `upload.getFile` 响应（1,048,604 字节）会超出其解帧上限（仓库测试 `one_mib_file_part_overflows_the_mtproto_frame_and_512_kib_fits`）。在不 fork 协议库的前提下不启用 1 MiB 分块，速度提升完全依靠并发。
+
+**桌面端设置（`apps/desktop/src-tauri/src/state.rs` / `SettingsPage.tsx`）**
+
+- `GuiTuning` 增加 `backup_workers: Option<usize>`（`None` = 跟随主设置）、`pool_auto: Option<bool>`、`obey_app_config_queue: Option<bool>`、`schema_version`。首次启动 v1.3.0（含旧 `desktop.json` 缺少 `schema_version` 或 `< 2`）自动写入「高速」预设：`limit=10, threads=16, pool_auto=true(40), backup_workers=None(跟随), adaptive=false, obey=false`。
+- 连接池自动值：`min(64, max(16, ceil((limit + backup_workers) × threads ÷ 8)))`；手动时 1–64。`TransferSettingsUpdate` 统一承载 `threads/limit/poolSize/adaptive/backupWorkers/backupFollowsMain/poolAuto/obeyAppConfigQueue`；`TransferSettingsDto` 增加实际 `backupWorkers/backupFollowsMain/poolAuto/obeyAppConfigQueue/appConfigHintSmall/appConfigHintLarge`，默认值字段对齐高速预设（16 / 10 / 40）。
+- 设置页「传输调优」改为「下载并发」：三档预设（均衡 4/8/自动/AIMD 开；高速 10/16/自动/AIMD 关；极限 20/16/自动/AIMD 关；默认不遵守队列建议）、同时下载个数快捷值 2/4/8/10/15/20、备份并发跟随开关、threads、自动/手动连接池、AIMD 开关、遵守 Telegram 队列建议开关及当前建议值显示；点击预设立即保存并重建连接，手动修改走「保存并重建连接」。
+- 备份任务启动/继续时按当前设置把有效备份并发写入 `ChatBackupOptions.media_workers`。
+
+**失败任务一键恢复（`retry_failed_transfers`）**
+
+- 桌面命令 `retry_failed_transfers`：列出当前命名空间所有 `Failed` 任务；下载任务通过 `update_task_state_if(Failed → Queued)` 原子转入队列并返回计数，上传/转发或缺少媒体/目标路径的任务跳过并计入 `skipped`。随后后台 dispatcher 以「同时下载个数」为窗口从队列逐个启动 `EngineHandle::resume_download`，其余任务在「进行中」以排队状态显示；启动前检查任务仍为 `Queued`，用户暂停/取消的任务会被跳过；任务调用失败时若仍为 `Queued` 则回落为 `Paused`，引擎被重建时剩余排队任务也回落 `Paused`。
+- 应用启动时 `try_open` 会把命名空间内残留的 `Queued` 任务（如批量重试期间退出应用）重置为 `Paused`，可在传输页手动继续，避免卡在排队状态。
+- 前端「传输 → 失败」提示条新增「全部重试并排队」按钮；成功后提示加入数量与被跳过的非下载任务数量，并自动切到「进行中」页。
+
+**文档与验证**
+
+- 新增 `docs/assets/gui/desktop-settings-concurrency.png`、`desktop-transfers-failed.png`；中英文 README 新增「下载速度与并发（v1.3.0）」章节与预设表，并更新备份媒体并行、传输页与已知限制说明。
+- 测试：`pool::tests::user_limit_overrides_app_config_queue_caps_when_obey_disabled`（15 个大文件并发名额、第 16 个等待、备份 queue-only 不占全局名额）、`state::tuning_tests`（自动池公式、默认高速预设、范围校验）、`chat_backup::tests::backup_media_worker_count_is_bounded`；扩展 `m2_queue_proxy`：注入一次 `upload.getFile` RPC 错误使下载失败，调用 `retry_failed_transfers` 后任务排队并自动重试完成、文件内容一致、无失败时返回 0。既有 `m1_flow` / `m2_download_flow` / `m3_flow` / `m4_backup_flow` 与引擎备份集成测试全部通过。
+- 前端预览验证（构建产物 + mock Tauri IPC + 无头 Edge CDP）：默认「高速」选中且 10/16/40；快捷 15 → 自动池 60，保存提示；点击「均衡」→ 4/8/16、AIMD 开；失败页 3 条（2 下载 + 1 上传）点击「全部重试并排队」→ 进行中页出现 2 条排队任务并提示跳过 1 条。
 
 ## 测试
 

@@ -371,12 +371,34 @@ export interface TransferSettings {
   limit: number;
   poolSize: number;
   adaptive: boolean;
+  backupWorkers: number;
+  backupFollowsMain: boolean;
+  poolAuto: boolean;
+  obeyAppConfigQueue: boolean;
+  appConfigHintSmall: number;
+  appConfigHintLarge: number;
   defaultThreads: number;
   defaultLimit: number;
   defaultPoolSize: number;
   chunkSize: number;
   namespace: string;
   version: string;
+}
+
+export interface TransferSettingsUpdate {
+  threads: number;
+  limit: number;
+  poolSize: number;
+  adaptive: boolean;
+  backupWorkers: number;
+  backupFollowsMain: boolean;
+  poolAuto: boolean;
+  obeyAppConfigQueue: boolean;
+}
+
+export interface RetryFailedTransfers {
+  queued: number;
+  skipped: number;
 }
 
 export interface NetworkSettings {
@@ -434,11 +456,12 @@ export const api = {
   pauseTransfer: (taskId: string) => invoke<void>("pause_transfer", { taskId }),
   cancelTransfer: (taskId: string) => invoke<void>("cancel_transfer", { taskId }),
   resumeTransfer: (taskId: string) => invoke<ResumeTransfer>("resume_transfer", { taskId }),
+  retryFailedTransfers: () => invoke<RetryFailedTransfers>("retry_failed_transfers"),
   getNetworkSettings: () => invoke<NetworkSettings>("get_network_settings"),
   setNetworkProxy: (input: string) => invoke<NetworkSettings>("set_network_proxy", { input }),
   getTransferSettings: () => invoke<TransferSettings>("get_transfer_settings"),
-  setTransferSettings: (req: { threads: number; limit: number; poolSize: number; adaptive: boolean }) =>
-    invoke<TransferSettings>("set_transfer_settings", req),
+  setTransferSettings: (req: TransferSettingsUpdate) =>
+    invoke<TransferSettings>("set_transfer_settings", { req }),
   getMediaThumbnail: (peer: PeerRef, messageId: number) =>
     invoke<string | null>("get_media_thumbnail", { peer, messageId }),
   backupDefaults: () => invoke<BackupDefaults>("get_backup_defaults"),
