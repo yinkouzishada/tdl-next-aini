@@ -1,7 +1,7 @@
 //! Desktop runtime state: owns the embedded headless `tdl-engine` and exposes
 //! login, account and chat operations as serializable DTOs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -393,12 +393,48 @@ pub struct TransferSettingsDto {
     pub limit: usize,
     pub pool_size: usize,
     pub adaptive: bool,
+    pub backup_workers: usize,
+    pub backup_follows_main: bool,
+    pub pool_auto: bool,
+    pub obey_app_config_queue: bool,
+    pub app_config_hint_small: usize,
+    pub app_config_hint_large: usize,
     pub default_threads: usize,
     pub default_limit: usize,
     pub default_pool_size: usize,
     pub chunk_size: i32,
     pub namespace: String,
     pub version: String,
+}
+
+/// Settings update payload for the desktop 「下载并发」 panel.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferSettingsUpdate {
+    pub threads: usize,
+    pub limit: usize,
+    #[serde(default)]
+    pub pool_size: usize,
+    pub adaptive: bool,
+    #[serde(default)]
+    pub backup_workers: Option<usize>,
+    #[serde(default = "default_true")]
+    pub backup_follows_main: bool,
+    #[serde(default = "default_true")]
+    pub pool_auto: bool,
+    #[serde(default)]
+    pub obey_app_config_queue: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryFailedTransfersDto {
+    pub queued: usize,
+    pub skipped: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -810,7 +846,20 @@ struct TuningValues {
     limit: usize,
     pool_size: usize,
     adaptive: bool,
+    /// `None` means backup media workers follow `limit`.
+    backup_workers: Option<usize>,
+    pool_auto: bool,
+    obey_app_config_queue: bool,
 }
+
+/// Current desktop default preset (「高速」): 10 files × 16 threads, auto pool,
+/// AIMD off, user setting takes precedence over Telegram's queue hints.
+const TUNING_SCHEMA_VERSION: u32 = 2;
+const DEFAULT_TUNING_THREADS: usize = 16;
+const DEFAULT_TUNING_LIMIT: usize = 10;
+const DEFAULT_TUNING_ADAPTIVE: bool = false;
+const DEFAULT_TUNING_POOL_AUTO: bool = true;
+const DEFAULT_TUNING_OBEY_QUEUE: bool = false;
 
 /// Persisted transfer tuning choices (`<data_dir>/desktop.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -823,6 +872,93 @@ struct GuiTuning {
     pool_size: Option<usize>,
     #[serde(default)]
     adaptive: Option<bool>,
+    /// `None` means backup media workers follow `limit`.
+    #[serde(default)]
+    backup_workers: Option<usize>,
+    #[serde(default)]
+    pool_auto: Option<bool>,
+    #[serde(default)]
+    obey_app_config_queue: Option<bool>,
+    #[serde(default)]
+    schema_version: Option<u32>,
+}
+
+fn high_preset_gui_tuning() -> GuiTuning {
+    GuiTuning {
+        threads: Some(DEFAULT_TUNING_THREADS),
+        limit: Some(DEFAULT_TUNING_LIMIT),
+        pool_size: None,
+        adaptive: Some(DEFAULT_TUNING_ADAPTIVE),
+        backup_workers: None,
+        pool_auto: Some(DEFAULT_TUNING_POOL_AUTO),
+        obey_app_config_queue: Some(DEFAULT_TUNING_OBEY_QUEUE),
+        schema_version: Some(TUNING_SCHEMA_VERSION),
+    }
+}
+
+fn effective_backup_workers(values: &TuningValues) -> usize {
+    values.backup_workers.unwrap_or(values.limit).clamp(1, 64)
+}
+
+fn auto_pool_size(limit: usize, threads: usize, backup_workers: usize) -> usize {
+    let streams = limit
+        .clamp(1, 64)
+        .saturating_add(backup_workers.clamp(1, 64))
+        .saturating_mul(threads.clamp(1, 64));
+    streams.div_ceil(8).clamp(16, 64)
+}
+
+fn effective_pool_size(values: &TuningValues) -> usize {
+    if values.pool_auto {
+        auto_pool_size(
+            values.limit,
+            values.threads,
+            effective_backup_workers(values),
+        )
+    } else {
+        values.pool_size.clamp(1, 64)
+    }
+}
+
+fn tuning_from_gui(tuning: Option<&GuiTuning>) -> TuningValues {
+    let default = high_preset_gui_tuning();
+    let src = tuning.unwrap_or(&default);
+    let threads = src
+        .threads
+        .filter(|v| (1..=64).contains(v))
+        .unwrap_or(DEFAULT_TUNING_THREADS);
+    let limit = src
+        .limit
+        .filter(|v| (1..=64).contains(v))
+        .unwrap_or(DEFAULT_TUNING_LIMIT);
+    let backup_workers = src.backup_workers.filter(|v| (1..=64).contains(v));
+    let pool_auto = src.pool_auto.unwrap_or(DEFAULT_TUNING_POOL_AUTO);
+    let manual_pool = src
+        .pool_size
+        .filter(|v| (1..=64).contains(v))
+        .unwrap_or(16);
+    let mut values = TuningValues {
+        threads,
+        limit,
+        pool_size: manual_pool,
+        adaptive: src.adaptive.unwrap_or(DEFAULT_TUNING_ADAPTIVE),
+        backup_workers,
+        pool_auto,
+        obey_app_config_queue: src
+            .obey_app_config_queue
+            .unwrap_or(DEFAULT_TUNING_OBEY_QUEUE),
+    };
+    values.pool_size = effective_pool_size(&values);
+    values
+}
+
+fn apply_tuning_to_config(cfg: &mut EngineConfig, tuning: &TuningValues) {
+    cfg.app.threads = tuning.threads;
+    cfg.app.limit = tuning.limit;
+    cfg.app.pool_size = effective_pool_size(tuning);
+    cfg.adaptive.max_workers = tuning.threads;
+    cfg.adaptive.enabled = tuning.adaptive;
+    cfg.obey_app_config_queue = tuning.obey_app_config_queue;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -833,24 +969,22 @@ struct GuiSettings {
     tuning: Option<GuiTuning>,
 }
 
-fn tuning_from_config(cfg: &EngineConfig) -> TuningValues {
-    TuningValues {
-        threads: cfg.app.threads,
-        limit: cfg.app.limit,
-        pool_size: cfg.app.pool_size,
-        adaptive: cfg.adaptive.enabled,
-    }
-}
-
-fn tuning_in_range(values: TuningValues) -> Result<(), String> {
+fn tuning_in_range(values: &TuningValues) -> Result<(), String> {
     for (label, value) in [
         ("每任务分块并发（threads）", values.threads),
-        ("同时传输任务（limit）", values.limit),
-        ("每数据中心连接池（pool）", values.pool_size),
+        ("同时下载个数（limit）", values.limit),
     ] {
         if !(1..=64).contains(&value) {
             return Err(format!("{label} 必须在 1–64 之间"));
         }
+    }
+    if let Some(value) = values.backup_workers
+        && !(1..=64).contains(&value)
+    {
+        return Err("备份同时下载媒体数 必须在 1–64 之间".to_string());
+    }
+    if !values.pool_auto && !(1..=64).contains(&values.pool_size) {
+        return Err("每数据中心连接池（pool） 必须在 1–64 之间".to_string());
     }
     Ok(())
 }
@@ -947,7 +1081,10 @@ fn parse_backup_time(value: Option<i64>, label: &str) -> Result<Option<i32>, Str
     }
 }
 
-fn backup_options_from_record(record: &BackupJobRecord) -> Result<ChatBackupOptions, String> {
+fn backup_options_from_record(
+    record: &BackupJobRecord,
+    media_workers: usize,
+) -> Result<ChatBackupOptions, String> {
     Ok(ChatBackupOptions {
         peer: record.peer.clone().into(),
         chat_title: record.chat_title.clone(),
@@ -961,6 +1098,7 @@ fn backup_options_from_record(record: &BackupJobRecord) -> Result<ChatBackupOpti
         download_media: record.download_media,
         max_media_bytes: None,
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        media_workers,
     })
 }
 
@@ -1097,9 +1235,22 @@ impl DesktopState {
         let data_dir = app.data_dir.clone();
         let env_proxy = app.proxy.clone();
         let settings_path = data_dir.join("desktop.json");
-        let loaded_settings = load_gui_settings(&settings_path);
+        let mut gui_settings = load_gui_settings(&settings_path);
+        let needs_tuning_migration = gui_settings
+            .tuning
+            .as_ref()
+            .and_then(|tuning| tuning.schema_version)
+            .unwrap_or(0)
+            < TUNING_SCHEMA_VERSION;
+        if needs_tuning_migration {
+            gui_settings.tuning = Some(high_preset_gui_tuning());
+            if let Err(err) = save_gui_settings(&settings_path, &gui_settings) {
+                eprintln!("could not persist migrated download tuning: {err}");
+            }
+        }
+        let tuning = tuning_from_gui(gui_settings.tuning.as_ref());
         let mut saved_proxy: Option<String> = None;
-        if let Some(raw) = loaded_settings.proxy.as_deref() {
+        if let Some(raw) = gui_settings.proxy.as_deref() {
             match parse_proxy_choice(raw) {
                 Ok(parsed) => {
                     app.proxy = parsed;
@@ -1112,27 +1263,11 @@ impl DesktopState {
                 Err(err) => eprintln!("ignoring invalid saved proxy setting: {err}"),
             }
         }
-        let mut adaptive_enabled = true;
-        if let Some(tuning) = loaded_settings.tuning.as_ref() {
-            if let Some(v) = tuning.threads.filter(|v| (1..=64).contains(v)) {
-                app.threads = v;
-            }
-            if let Some(v) = tuning.limit.filter(|v| (1..=64).contains(v)) {
-                app.limit = v;
-            }
-            if let Some(v) = tuning.pool_size.filter(|v| (1..=64).contains(v)) {
-                app.pool_size = v;
-            }
-            if let Some(v) = tuning.adaptive {
-                adaptive_enabled = v;
-            }
-        }
         let base_profile = app.app_profile.clone();
         let ntp = app.ntp_server.clone();
         let mut cfg = EngineConfig::from_app_config(app)
             .map_err(|e| map_err("引擎配置无效", e))?;
-        cfg.adaptive.enabled = adaptive_enabled;
-        cfg.adaptive.max_workers = cfg.app.threads;
+        apply_tuning_to_config(&mut cfg, &tuning);
         let namespace = cfg.app.namespace.clone();
 
         let storage = StorageHandle::open_with_lock_cancellation(
@@ -1162,6 +1297,28 @@ impl DesktopState {
 
         if let Err(err) = engine.reconcile_on_startup().await {
             eprintln!("startup reconciliation was incomplete: {err}");
+        }
+        // Batch "retry all" queues tasks as Queued in SQLite and drives them from an
+        // in-process dispatcher. If the app closed mid-batch, return leftovers to
+        // Paused so they remain visible and resumable instead of sticking in Queued.
+        if let Ok(tasks) = engine.storage().list_unfinished_tasks(Some(&namespace)).await {
+            let now_ms = tdl_core::now_unix_ms();
+            for task in tasks {
+                if task.state == TransferState::Queued {
+                    let _ = engine
+                        .storage()
+                        .update_task_state_if(
+                            task.id,
+                            TransferState::Queued,
+                            &[],
+                            TransferState::Paused,
+                            Some("paused after app restart".to_string()),
+                            None,
+                            now_ms,
+                        )
+                        .await;
+                }
+            }
         }
         let backup_jobs = load_backup_jobs(&data_dir);
 
@@ -1982,6 +2139,148 @@ impl DesktopState {
         Ok(ResumeTransferDto { task_id })
     }
 
+    /// Moves every failed download task of the current namespace into the Queued state
+    /// and drives them through a bounded dispatcher (window = configured download
+    /// concurrency), so users do not need to click retry one by one. Upload/forward
+    /// failures and rows missing media/destination are skipped.
+    pub async fn retry_failed_transfers(&self) -> Result<RetryFailedTransfersDto, String> {
+        self.ensure_ready()?;
+        let (engine, namespace) = {
+            let guard = self.inner.lock().await;
+            let inner = guard.as_ref().ok_or("引擎未初始化")?;
+            (Arc::clone(&inner.engine), inner.namespace.clone())
+        };
+        let tasks = engine
+            .storage()
+            .list_unfinished_tasks(Some(&namespace))
+            .await
+            .map_err(|e| map_err("读取失败任务失败", e))?;
+        let mut skipped = 0usize;
+        let mut pending: VecDeque<(TransferId, KernelDownloadRequest)> = VecDeque::new();
+        let now_ms = tdl_core::now_unix_ms();
+        for task in tasks {
+            if task.state != TransferState::Failed {
+                continue;
+            }
+            if task.kind != TransferKind::Download {
+                skipped += 1;
+                continue;
+            }
+            let (Some(media), Some(dest)) = (task.media.clone(), task.destination.clone()) else {
+                skipped += 1;
+                continue;
+            };
+            let base_dir = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf();
+            let relative_path = dest
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("download.bin"));
+            let request = KernelDownloadRequest {
+                task_id: Some(task.id),
+                namespace: task.namespace,
+                media,
+                base_dir,
+                relative_path,
+                create_base_dir: true,
+                overwrite: false,
+                restart: false,
+                pause_on_cancel: true,
+                takeout: None,
+                exempt_task_limit: false,
+            };
+            match engine
+                .storage()
+                .update_task_state_if(
+                    task.id,
+                    TransferState::Failed,
+                    &[],
+                    TransferState::Queued,
+                    None,
+                    None,
+                    now_ms,
+                )
+                .await
+            {
+                Ok(tdl_storage::TaskStateUpdateOutcome::Updated(_)) => {
+                    pending.push_back((task.id, request));
+                }
+                Ok(_) => skipped += 1,
+                Err(err) => return Err(map_err("将失败任务加入队列失败", err)),
+            }
+        }
+        let queued = pending.len();
+        if queued > 0 {
+            let window = engine.config().app.limit.clamp(1, 64);
+            tauri::async_runtime::spawn(async move {
+                use tokio::task::JoinSet;
+                let cancel = engine.cancel_token();
+                let mut active: JoinSet<()> = JoinSet::new();
+                while !pending.is_empty() || !active.is_empty() {
+                    while active.len() < window {
+                        let Some((id, request)) = pending.pop_front() else {
+                            break;
+                        };
+                        match engine.get_task(id).await {
+                            Ok(Some(task)) if task.state == TransferState::Queued => {}
+                            _ => continue,
+                        }
+                        let eng = Arc::clone(&engine);
+                        let token = cancel.clone();
+                        active.spawn(async move {
+                            if eng.resume_download(request, token).await.is_err() {
+                                if let Ok(Some(task)) = eng.get_task(id).await
+                                    && task.state == TransferState::Queued
+                                {
+                                    let _ = eng
+                                        .storage()
+                                        .update_task_state_if(
+                                            id,
+                                            TransferState::Queued,
+                                            &[],
+                                            TransferState::Paused,
+                                            None,
+                                            None,
+                                            tdl_core::now_unix_ms(),
+                                        )
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                    if active.is_empty() {
+                        break;
+                    }
+                    if active.join_next().await.is_none() {
+                        break;
+                    }
+                }
+                for (id, _) in pending {
+                    if let Ok(Some(task)) = engine.get_task(id).await
+                        && task.state == TransferState::Queued
+                    {
+                        let _ = engine
+                            .storage()
+                            .update_task_state_if(
+                                id,
+                                TransferState::Queued,
+                                &[],
+                                TransferState::Paused,
+                                None,
+                                None,
+                                tdl_core::now_unix_ms(),
+                            )
+                            .await;
+                    }
+                }
+            });
+        }
+        Ok(RetryFailedTransfersDto { queued, skipped })
+    }
+
     pub async fn get_network_settings(&self) -> Result<NetworkSettingsDto, String> {
         self.ensure_ready()?;
         let guard = self.inner.lock().await;
@@ -2075,50 +2374,74 @@ impl DesktopState {
         self.ensure_ready()?;
         let guard = self.inner.lock().await;
         let inner = guard.as_ref().ok_or("引擎未初始化")?;
-        Ok(self.transfer_settings_dto(inner))
+        Ok(self.transfer_settings_dto(inner).await)
     }
 
-    fn transfer_settings_dto(&self, inner: &Inner) -> TransferSettingsDto {
+    async fn transfer_settings_dto(&self, inner: &Inner) -> TransferSettingsDto {
         let cfg = inner.engine.config();
-        let defaults = AppConfig::default();
+        let file = load_gui_settings(&self.settings_path);
+        let tuning = tuning_from_gui(file.tuning.as_ref());
+        let (hint_small, hint_large) = inner.engine.app_config_hint_limits().await;
         TransferSettingsDto {
             threads: cfg.app.threads,
             limit: cfg.app.limit,
             pool_size: cfg.app.pool_size,
             adaptive: cfg.adaptive.enabled,
-            default_threads: defaults.threads,
-            default_limit: defaults.limit,
-            default_pool_size: defaults.pool_size,
+            backup_workers: effective_backup_workers(&tuning),
+            backup_follows_main: tuning.backup_workers.is_none(),
+            pool_auto: tuning.pool_auto,
+            obey_app_config_queue: tuning.obey_app_config_queue,
+            app_config_hint_small: hint_small,
+            app_config_hint_large: hint_large,
+            default_threads: DEFAULT_TUNING_THREADS,
+            default_limit: DEFAULT_TUNING_LIMIT,
+            default_pool_size: auto_pool_size(
+                DEFAULT_TUNING_LIMIT,
+                DEFAULT_TUNING_THREADS,
+                DEFAULT_TUNING_LIMIT,
+            ),
             chunk_size: cfg.app.part_size,
             namespace: inner.namespace.to_string(),
             version: self.version.clone(),
         }
     }
 
-    /// Saves transfer tuning (threads/limit/pool + AIMD switch) and rebuilds the engine.
-    ///
-    /// Values apply to newly started/resumed transfers; the engine is replaced so active
-    /// transfers may pause and can be resumed from the Transfers page.
+    /// Saves download-concurrency settings (download/backup workers, per-file chunk
+    /// threads, auto/manual pool, AIMD and Telegram queue-hint policy) and rebuilds
+    /// the engine. Values apply to newly started/resumed transfers; active transfers
+    /// may pause and can be resumed from the Transfers page.
     pub async fn set_transfer_settings(
         &self,
-        threads: usize,
-        limit: usize,
-        pool_size: usize,
-        adaptive: bool,
+        req: TransferSettingsUpdate,
     ) -> Result<TransferSettingsDto, String> {
         self.ensure_ready()?;
-        let next = TuningValues {
-            threads,
-            limit,
-            pool_size,
-            adaptive,
+        let backup_workers = if req.backup_follows_main {
+            None
+        } else {
+            Some(req.backup_workers.unwrap_or(req.limit))
         };
-        tuning_in_range(next)?;
+        let mut next = TuningValues {
+            threads: req.threads,
+            limit: req.limit,
+            pool_size: req.pool_size,
+            adaptive: req.adaptive,
+            backup_workers,
+            pool_auto: req.pool_auto,
+            obey_app_config_queue: req.obey_app_config_queue,
+        };
+        if req.pool_auto {
+            next.pool_size = auto_pool_size(
+                next.limit,
+                next.threads,
+                effective_backup_workers(&next),
+            );
+        }
+        tuning_in_range(&next)?;
         self.stop_serve_internal().await;
         let mut guard = self.inner.lock().await;
         let inner = guard.as_mut().ok_or("引擎未初始化")?;
         let previous_file = load_gui_settings(&self.settings_path);
-        let previous_tuning = tuning_from_config(inner.engine.config());
+        let previous_tuning = tuning_from_gui(previous_file.tuning.as_ref());
         let previous_proxy = inner.engine.config().app.proxy.clone();
 
         let mut next_file = previous_file.clone();
@@ -2127,6 +2450,10 @@ impl DesktopState {
             limit: Some(next.limit),
             pool_size: Some(next.pool_size),
             adaptive: Some(next.adaptive),
+            backup_workers: next.backup_workers,
+            pool_auto: Some(next.pool_auto),
+            obey_app_config_queue: Some(next.obey_app_config_queue),
+            schema_version: Some(TUNING_SCHEMA_VERSION),
         });
         save_gui_settings(&self.settings_path, &next_file)?;
         if let Err(err) = self
@@ -2149,7 +2476,13 @@ impl DesktopState {
                 .await;
             return Err(err);
         }
-        Ok(self.transfer_settings_dto(inner))
+        Ok(self.transfer_settings_dto(inner).await)
+    }
+
+    /// Effective backup media worker count from the saved download-concurrency settings.
+    fn current_backup_workers(&self) -> usize {
+        let file = load_gui_settings(&self.settings_path);
+        effective_backup_workers(&tuning_from_gui(file.tuning.as_ref()))
     }
 
     async fn rebuild_engine(
@@ -2164,11 +2497,7 @@ impl DesktopState {
         let mut cfg = inner.engine.config().clone();
         cfg.app.proxy = proxy;
         if let Some(t) = tuning {
-            cfg.app.threads = t.threads;
-            cfg.app.limit = t.limit;
-            cfg.app.pool_size = t.pool_size;
-            cfg.adaptive.max_workers = t.threads;
-            cfg.adaptive.enabled = t.adaptive;
+            apply_tuning_to_config(&mut cfg, &t);
         }
         cfg.app.namespace = ns.clone();
         let secrets = inner
@@ -2860,7 +3189,7 @@ impl DesktopState {
             }
         }
         self.persist_backup_jobs()?;
-        let opts = backup_options_from_record(&record)?;
+        let opts = backup_options_from_record(&record, self.current_backup_workers())?;
         let cancel = CancelToken::new();
         self.spawn_backup_job(record.clone(), engine, opts, cancel);
         Ok(record)
@@ -3024,7 +3353,7 @@ impl DesktopState {
                 record.namespace
             ));
         }
-        let opts = backup_options_from_record(&record)?;
+        let opts = backup_options_from_record(&record, self.current_backup_workers())?;
         let updated = {
             let mut jobs = self
                 .backup_jobs
@@ -3457,5 +3786,61 @@ mod backup_title_tests {
         let sanitized = sanitize_backup_title(&edge);
         assert_eq!(sanitized.chars().count(), BACKUP_TITLE_MAX_CHARS - 1);
         assert_eq!(sanitized, "x".repeat(BACKUP_TITLE_MAX_CHARS - 1));
+    }
+}
+
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::{
+        GuiTuning, auto_pool_size, effective_backup_workers, effective_pool_size, tuning_from_gui,
+        tuning_in_range,
+    };
+
+    #[test]
+    fn auto_pool_formula_matches_documented_presets() {
+        assert_eq!(auto_pool_size(4, 8, 4), 16);
+        assert_eq!(auto_pool_size(10, 16, 10), 40);
+        assert_eq!(auto_pool_size(15, 16, 15), 60);
+        assert_eq!(auto_pool_size(20, 16, 20), 64);
+        assert_eq!(auto_pool_size(1, 1, 1), 16);
+    }
+
+    #[test]
+    fn tuning_defaults_to_high_preset_and_follows_backup_workers() {
+        let values = tuning_from_gui(None);
+        assert_eq!(values.threads, 16);
+        assert_eq!(values.limit, 10);
+        assert!(!values.adaptive);
+        assert!(values.pool_auto);
+        assert!(!values.obey_app_config_queue);
+        assert_eq!(effective_backup_workers(&values), 10);
+        assert_eq!(effective_pool_size(&values), 40);
+        assert!(tuning_in_range(&values).is_ok());
+
+        let explicit = tuning_from_gui(Some(&GuiTuning {
+            threads: Some(8),
+            limit: Some(6),
+            backup_workers: Some(12),
+            pool_auto: Some(false),
+            pool_size: Some(24),
+            ..GuiTuning::default()
+        }));
+        assert_eq!(explicit.backup_workers, Some(12));
+        assert_eq!(effective_backup_workers(&explicit), 12);
+        assert_eq!(effective_pool_size(&explicit), 24);
+    }
+
+    #[test]
+    fn tuning_rejects_out_of_range_values() {
+        let mut values = tuning_from_gui(None);
+        values.threads = 0;
+        assert!(tuning_in_range(&values).is_err());
+        let mut values = tuning_from_gui(None);
+        values.limit = 65;
+        assert!(tuning_in_range(&values).is_err());
+        let mut values = tuning_from_gui(None);
+        values.backup_workers = Some(0);
+        assert!(tuning_in_range(&values).is_err());
     }
 }

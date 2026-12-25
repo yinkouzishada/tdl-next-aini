@@ -470,6 +470,16 @@ impl EngineHandle {
         self.inner.pool.telemetry().await
     }
 
+    /// Telegram `appConfig` small/large queue suggestions (for display; not enforced
+    /// when `obey_app_config_queue` is disabled).
+    pub async fn app_config_hint_limits(&self) -> (usize, usize) {
+        let hints = self.inner.pool.app_config_hints().await;
+        (
+            hints.small_queue_max_active_operations_count,
+            hints.large_queue_max_active_operations_count,
+        )
+    }
+
     // Only a loaded session or a successful login on this backend can establish ownership.
     pub(crate) fn bind_session(&self, owner: Option<i64>, revision: SessionRevision) {
         *self

@@ -17,6 +17,7 @@ import {
   type BootstrapInfo,
   type NetworkSettings,
   type TransferSettings,
+  type TransferSettingsUpdate,
 } from "../lib/api";
 
 interface SettingsPageProps {
@@ -39,6 +40,57 @@ const MODES: { id: ProxyMode; label: string; desc: string }[] = [
   { id: "manual", label: "手动代理", desc: "填写 socks5:// 或 http:// 地址" },
 ];
 
+const LIMIT_QUICK_PICKS = [2, 4, 8, 10, 15, 20];
+
+interface DownloadPreset {
+  id: "balanced" | "fast" | "extreme";
+  name: string;
+  desc: string;
+  limit: number;
+  threads: number;
+  adaptive: boolean;
+  obeyQueueHints: boolean;
+}
+
+const DOWNLOAD_PRESETS: DownloadPreset[] = [
+  {
+    id: "balanced",
+    name: "均衡",
+    desc: "4 个文件 · 8 线程 · AIMD 开",
+    limit: 4,
+    threads: 8,
+    adaptive: true,
+    obeyQueueHints: false,
+  },
+  {
+    id: "fast",
+    name: "高速",
+    desc: "10 个文件 · 16 线程 · AIMD 关",
+    limit: 10,
+    threads: 16,
+    adaptive: false,
+    obeyQueueHints: false,
+  },
+  {
+    id: "extreme",
+    name: "极限",
+    desc: "20 个文件 · 16 线程 · AIMD 关",
+    limit: 20,
+    threads: 16,
+    adaptive: false,
+    obeyQueueHints: false,
+  },
+];
+
+function autoPoolFor(limitRaw: string, threadsRaw: string, backupRaw: string): number | null {
+  const limit = Number(limitRaw);
+  const threads = Number(threadsRaw);
+  const backup = Number(backupRaw);
+  if (![limit, threads, backup].every((n) => Number.isInteger(n) && n >= 1 && n <= 64)) return null;
+  const streams = (limit + backup) * threads;
+  return Math.min(64, Math.max(16, Math.ceil(streams / 8)));
+}
+
 function parseTuningNumber(raw: string, label: string): number {
   const value = Number(raw);
   if (!Number.isInteger(value) || value < 1 || value > 64) {
@@ -56,12 +108,28 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
   const [error, setError] = useState<string | null>(null);
 
   const [tuning, setTuning] = useState<TransferSettings | null>(null);
-  const [threads, setThreads] = useState("4");
-  const [limit, setLimit] = useState("2");
-  const [poolSize, setPoolSize] = useState("8");
-  const [adaptive, setAdaptive] = useState(true);
+  const [threads, setThreads] = useState("16");
+  const [limit, setLimit] = useState("10");
+  const [poolAuto, setPoolAuto] = useState(true);
+  const [poolSize, setPoolSize] = useState("40");
+  const [adaptive, setAdaptive] = useState(false);
+  const [backupFollow, setBackupFollow] = useState(true);
+  const [backupWorkers, setBackupWorkers] = useState("10");
+  const [obeyQueueHints, setObeyQueueHints] = useState(false);
   const [tuningSaving, setTuningSaving] = useState(false);
   const [tuningError, setTuningError] = useState<string | null>(null);
+
+  const syncTuning = useCallback((transfer: TransferSettings) => {
+    setTuning(transfer);
+    setThreads(String(transfer.threads));
+    setLimit(String(transfer.limit));
+    setPoolAuto(transfer.poolAuto);
+    setPoolSize(String(transfer.poolSize));
+    setAdaptive(transfer.adaptive);
+    setBackupFollow(transfer.backupFollowsMain);
+    setBackupWorkers(String(transfer.backupWorkers));
+    setObeyQueueHints(transfer.obeyAppConfigQueue);
+  }, []);
 
   const [appearance, setAppearanceState] = useState<AppearanceState>(() => getAppearance());
   useEffect(() => subscribeAppearance(setAppearanceState), []);
@@ -83,17 +151,13 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
       setSettings(info);
       setMode(info.mode);
       setUrl(info.url);
-      setTuning(transfer);
-      setThreads(String(transfer.threads));
-      setLimit(String(transfer.limit));
-      setPoolSize(String(transfer.poolSize));
-      setAdaptive(transfer.adaptive);
+      syncTuning(transfer);
     } catch (err) {
       setError(errorText(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [syncTuning]);
 
   useEffect(() => {
     void load();
@@ -122,48 +186,99 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
     }
   };
 
+  const backupEffectiveText = backupFollow ? limit : backupWorkers;
+  const autoPool = autoPoolFor(limit, threads, backupEffectiveText);
+  const poolDisplay = poolAuto ? (autoPool !== null ? String(autoPool) : "—") : poolSize;
+
   const tuningDirty =
     tuning !== null &&
     (Number(threads) !== tuning.threads ||
       Number(limit) !== tuning.limit ||
-      Number(poolSize) !== tuning.poolSize ||
-      adaptive !== tuning.adaptive);
+      poolAuto !== tuning.poolAuto ||
+      (!poolAuto && Number(poolSize) !== tuning.poolSize) ||
+      (poolAuto && autoPool !== null && autoPool !== tuning.poolSize) ||
+      adaptive !== tuning.adaptive ||
+      backupFollow !== tuning.backupFollowsMain ||
+      (!backupFollow && Number(backupWorkers) !== tuning.backupWorkers) ||
+      obeyQueueHints !== tuning.obeyAppConfigQueue);
+
+  const saveTuning = async (next: TransferSettingsUpdate, toastText: string): Promise<boolean> => {
+    setTuningError(null);
+    setTuningSaving(true);
+    try {
+      const info = await api.setTransferSettings(next);
+      syncTuning(info);
+      const net = await api.getNetworkSettings();
+      setSettings(net);
+      onToast(toastText);
+      return true;
+    } catch (err) {
+      setTuningError(errorText(err));
+      return false;
+    } finally {
+      setTuningSaving(false);
+    }
+  };
 
   const applyTuning = async () => {
     setTuningError(null);
     let nextThreads: number;
     let nextLimit: number;
     let nextPool: number;
+    let nextBackup: number;
     try {
-      nextThreads = parseTuningNumber(threads, "每任务分块并发（threads）");
-      nextLimit = parseTuningNumber(limit, "同时传输任务（limit）");
-      nextPool = parseTuningNumber(poolSize, "每数据中心连接池（pool）");
+      nextThreads = parseTuningNumber(threads, "每文件分块并发（threads）");
+      nextLimit = parseTuningNumber(limit, "同时下载个数");
+      if (!poolAuto) nextPool = parseTuningNumber(poolSize, "每数据中心连接池（pool）");
+      else {
+        const auto = autoPoolFor(limit, threads, backupFollow ? limit : backupWorkers);
+        if (auto === null) throw new Error("自动连接池参数无效（同时下载个数、threads、备份并发需为 1–64）");
+        nextPool = auto;
+      }
+      nextBackup = backupFollow ? nextLimit : parseTuningNumber(backupWorkers, "备份同时下载媒体数");
     } catch (err) {
       setTuningError(errorText(err));
       return;
     }
-    setTuningSaving(true);
-    try {
-      const info = await api.setTransferSettings({
+    await saveTuning(
+      {
         threads: nextThreads,
         limit: nextLimit,
         poolSize: nextPool,
         adaptive,
-      });
-      setTuning(info);
-      setThreads(String(info.threads));
-      setLimit(String(info.limit));
-      setPoolSize(String(info.poolSize));
-      setAdaptive(info.adaptive);
-      const net = await api.getNetworkSettings();
-      setSettings(net);
-      onToast("传输调优已保存，引擎已按新并发配置重建连接");
-    } catch (err) {
-      setTuningError(errorText(err));
-    } finally {
-      setTuningSaving(false);
-    }
+        backupWorkers: nextBackup,
+        backupFollowsMain: backupFollow,
+        poolAuto,
+        obeyAppConfigQueue: obeyQueueHints,
+      },
+      "下载并发已保存，引擎已按新并发配置重建连接",
+    );
   };
+
+  const applyPreset = async (preset: DownloadPreset) => {
+    await saveTuning(
+      {
+        threads: preset.threads,
+        limit: preset.limit,
+        poolSize: 16,
+        adaptive: preset.adaptive,
+        backupWorkers: preset.limit,
+        backupFollowsMain: true,
+        poolAuto: true,
+        obeyAppConfigQueue: preset.obeyQueueHints,
+      },
+      `已套用「${preset.name}」预设并重建连接`,
+    );
+  };
+
+  const presetActive = (preset: DownloadPreset) =>
+    tuning !== null &&
+    Number(limit) === preset.limit &&
+    Number(threads) === preset.threads &&
+    adaptive === preset.adaptive &&
+    poolAuto &&
+    backupFollow &&
+    obeyQueueHints === preset.obeyQueueHints;
 
   const partSizeMb = settings ? (settings.partSize / 1024 / 1024).toFixed(2).replace(/0+$/, "").replace(/\.$/, "") : "—";
 
@@ -172,7 +287,7 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
       <div className="page-head">
         <div>
           <h1>设置</h1>
-          <p>网络代理、传输调优与运行信息。代理或并发修改保存后立即生效：引擎会用新配置重建连接，当前账号、队列与历史不受影响。</p>
+          <p>外观、网络代理、下载并发与运行信息。代理或并发修改保存后立即生效：引擎会用新配置重建连接，当前账号、队列与历史不受影响。</p>
         </div>
         <div className="page-actions">
           <button type="button" className="btn ghost" onClick={() => void load()} disabled={loading || saving || tuningSaving}>
@@ -355,20 +470,37 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
       <section className="card panel">
         <header className="panel-head">
           <div>
-            <h3>传输调优</h3>
+            <h3>下载并发</h3>
             <p className="field-help">
-              分块并发下载、连接池与自适应限速。保存后引擎会重建连接，正在运行的任务可能暂停，可在「传输」页恢复续传。
+              同时下载个数、备份并发、单文件分块并发与连接池共同决定下载速度；还可一键套用预设。保存后引擎会重建连接，正在运行的任务可能暂停，可在「传输」页恢复续传。
             </p>
           </div>
           {tuning ? (
-            <div className="proxy-current">
-              <span className="proxy-label">分块大小</span>
-              <strong>
-                {(tuning.chunkSize / 1024 / 1024).toFixed(2).replace(/0+$/, "").replace(/\.$/, "")} MiB
-              </strong>
-            </div>
+            <span className={`appearance-current${tuning.obeyAppConfigQueue ? "" : " fast"}`}>
+              {tuning.obeyAppConfigQueue ? "遵守 Telegram 队列建议" : "用户设置优先"}
+            </span>
           ) : null}
         </header>
+
+        {tuning ? (
+          <div className="download-presets" role="group" aria-label="下载并发预设">
+            {DOWNLOAD_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className={`download-preset${presetActive(preset) ? " active" : ""}`}
+                onClick={() => void applyPreset(preset)}
+                disabled={tuningSaving}
+              >
+                <strong>{preset.name}</strong>
+                <span>{preset.desc}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+        <p className="field-help preset-note">
+          预设会立即保存并重建连接；「高速 / 极限」并发较高，可能触发 Telegram 限流等待（FloodWait），建议先试「高速」，稳定后再升「极限」。右侧也按你的环境显示 Telegram 当前队列建议：小文件 {tuning?.appConfigHintSmall ?? 5} / 大文件 {tuning?.appConfigHintLarge ?? 2}。
+        </p>
 
         {tuningError ? (
           <div className="alert error" role="alert">
@@ -378,7 +510,77 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
 
         <div className="form-grid tuning-grid">
           <label className="field">
-            <span className="field-label">每任务分块并发（threads）</span>
+            <span className="field-label">同时下载个数</span>
+            <input
+              className="input mono"
+              type="number"
+              min={1}
+              max={64}
+              step={1}
+              value={limit}
+              onChange={(e) => {
+                setLimit(e.target.value);
+                if (tuningError) setTuningError(null);
+              }}
+              disabled={tuningSaving || !tuning}
+            />
+            <div className="quick-picks" role="group" aria-label="同时下载个数快捷值">
+              {LIMIT_QUICK_PICKS.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  className={`quick-pick${Number(limit) === n ? " active" : ""}`}
+                  onClick={() => {
+                    setLimit(String(n));
+                    if (backupFollow) setBackupWorkers(String(n));
+                    if (tuningError) setTuningError(null);
+                  }}
+                  disabled={tuningSaving || !tuning}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+            <span className="field-help">
+              同时运行的下载文件数（1–64）；不再被 Telegram 的 5 / 2 队列建议卡住（除非打开下方开关）。
+            </span>
+          </label>
+
+          <label className="field">
+            <span className="field-label">备份同时下载媒体数</span>
+            <input
+              className="input mono"
+              type="number"
+              min={1}
+              max={64}
+              step={1}
+              value={backupFollow ? limit : backupWorkers}
+              onChange={(e) => {
+                setBackupWorkers(e.target.value);
+                if (tuningError) setTuningError(null);
+              }}
+              disabled={tuningSaving || !tuning || backupFollow}
+            />
+            <span className="check-inline">
+              <input
+                type="checkbox"
+                checked={backupFollow}
+                onChange={(e) => {
+                  setBackupFollow(e.target.checked);
+                  if (!e.target.checked) setBackupWorkers(limit);
+                  if (tuningError) setTuningError(null);
+                }}
+                disabled={tuningSaving || !tuning}
+              />
+              跟随「同时下载个数」
+            </span>
+            <span className="field-help">
+              备份导出时同时下载的媒体文件数（1–64）；不占普通下载名额，默认跟随主设置。
+            </span>
+          </label>
+
+          <label className="field">
+            <span className="field-label">每文件分块并发（threads）</span>
             <input
               className="input mono"
               type="number"
@@ -393,29 +595,11 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
               disabled={tuningSaving || !tuning}
             />
             <span className="field-help">
-              单个文件同时拉取的分块数，默认 {tuning?.defaultThreads ?? 4}，范围 1–64；慢慢加到 8–16 观察效果。
+              单个文件同时拉取的分块数（1–64），默认 16；单文件下载速度主要靠它。
             </span>
           </label>
-          <label className="field">
-            <span className="field-label">同时传输任务（limit）</span>
-            <input
-              className="input mono"
-              type="number"
-              min={1}
-              max={64}
-              step={1}
-              value={limit}
-              onChange={(e) => {
-                setLimit(e.target.value);
-                if (tuningError) setTuningError(null);
-              }}
-              disabled={tuningSaving || !tuning}
-            />
-            <span className="field-help">
-              同时运行的下载任务数，默认 {tuning?.defaultLimit ?? 2}，范围 1–64。
-            </span>
-          </label>
-          <label className="field">
+
+          <div className="field">
             <span className="field-label">每数据中心连接池（pool）</span>
             <input
               className="input mono"
@@ -423,17 +607,30 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
               min={1}
               max={64}
               step={1}
-              value={poolSize}
+              value={poolDisplay}
               onChange={(e) => {
                 setPoolSize(e.target.value);
                 if (tuningError) setTuningError(null);
               }}
-              disabled={tuningSaving || !tuning}
+              disabled={tuningSaving || !tuning || poolAuto}
             />
-            <span className="field-help">
-              每个数据中心的独立媒体连接数，默认 {tuning?.defaultPoolSize ?? 8}，范围 1–64。
+            <span className="check-inline">
+              <input
+                type="checkbox"
+                checked={poolAuto}
+                onChange={(e) => {
+                  setPoolAuto(e.target.checked);
+                  if (!e.target.checked) setPoolSize(String(tuning?.poolSize ?? 16));
+                  if (tuningError) setTuningError(null);
+                }}
+                disabled={tuningSaving || !tuning}
+              />
+              自动（按并发数 × threads ÷ 8，取 16–64）
             </span>
-          </label>
+            <span className="field-help">
+              每个数据中心的独立媒体连接数；自动值 = max(16, (同时下载 + 备份并发) × threads ÷ 8)，上限 64。
+            </span>
+          </div>
         </div>
 
         <label className="check-line">
@@ -449,13 +646,31 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
           <span>
             <strong>自适应限速（AIMD）</strong>
             ：遇到限流（FloodWait）、瞬断错误或延迟尖峰时自动减半并发，连续成功后逐步加回。
-            当前网络抖动大或代理较慢时它可能把并发压到 1；关闭后固定按上面的 threads 并发，不再自动降速（仍会遵守 Telegram 的限流等待）。
+            高速/极限预设默认关闭；关闭后固定按上面的 threads 并发，不再因延迟抖动自动降速（仍会遵守 Telegram 的限流等待）。
+          </span>
+        </label>
+
+        <label className="check-line">
+          <input
+            type="checkbox"
+            checked={obeyQueueHints}
+            onChange={(e) => {
+              setObeyQueueHints(e.target.checked);
+              if (tuningError) setTuningError(null);
+            }}
+            disabled={tuningSaving || !tuning}
+          />
+          <span>
+            <strong>遵守 Telegram 队列建议</strong>
+            ：开启时按 Telegram 返回的建议（小文件 {tuning?.appConfigHintSmall ?? 5} 个 / 大文件 {tuning?.appConfigHintLarge ?? 2} 个）额外限制同时下载数；
+            关闭时以「同时下载个数」为准，只保留 FloodWait 冷却等待。
           </span>
         </label>
 
         <div className="row between">
           <span className="field-help">
-            保存位置：数据目录下的 <code>desktop.json</code>；当前生效值见下方运行信息。
+            保存位置：数据目录下的 <code>desktop.json</code>；当前生效值见下方运行信息。分块大小固定为{' '}
+            {partSizeMb} MiB（协议层受 grammers-mtproto 帧上限约束）。
           </span>
           <button
             type="button"
@@ -463,7 +678,7 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
             onClick={() => void applyTuning()}
             disabled={tuningSaving || loading || !tuning || !tuningDirty}
           >
-            {tuningSaving ? "正在重建引擎…" : "保存调优并重连"}
+            {tuningSaving ? "正在重建引擎…" : "保存并重建连接"}
           </button>
         </div>
       </section>
@@ -473,7 +688,7 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
           <div>
             <h3>运行信息</h3>
             <p className="field-help">
-              来自引擎配置的只读信息；并发参数显示当前生效值，可在上方「传输调优」修改（启动时环境变量
+              来自引擎配置的只读信息；并发参数显示当前生效值，可在上方「下载并发」修改（启动时环境变量
               TDLN_* 作为初始值）。
             </p>
           </div>
@@ -499,16 +714,30 @@ export default function SettingsPage({ boot, onToast, onShowOnboarding }: Settin
               <dd>{partSizeMb} MiB</dd>
             </div>
             <div>
-              <dt>每任务分块并发（threads）</dt>
-              <dd>{settings.threads}</dd>
-            </div>
-            <div>
-              <dt>同时传输任务（limit）</dt>
+              <dt>同时下载个数</dt>
               <dd>{settings.limit}</dd>
             </div>
             <div>
+              <dt>备份同时下载媒体数</dt>
+              <dd>{tuning ? (tuning.backupFollowsMain ? `${tuning.backupWorkers}（跟随主设置）` : tuning.backupWorkers) : settings.limit}</dd>
+            </div>
+            <div>
+              <dt>每文件分块并发（threads）</dt>
+              <dd>{settings.threads}</dd>
+            </div>
+            <div>
               <dt>每数据中心连接池（pool）</dt>
-              <dd>{settings.poolSize}</dd>
+              <dd>
+                {settings.poolSize}
+                {tuning?.poolAuto ? "（自动）" : ""}
+              </dd>
+            </div>
+            <div>
+              <dt>Telegram 队列建议</dt>
+              <dd>
+                小文件 {tuning?.appConfigHintSmall ?? 5} / 大文件 {tuning?.appConfigHintLarge ?? 2}
+                {tuning ? (tuning.obeyAppConfigQueue ? "（已遵守）" : "（未启用，按用户设置）") : ""}
+              </dd>
             </div>
             <div>
               <dt>登录状态</dt>

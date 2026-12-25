@@ -56,6 +56,10 @@ pub struct EngineConfig {
     pub event_channel_capacity: usize,
     pub max_file_ref_refreshes: u32,
     pub max_chunk_retries: u32,
+    /// When true (default), tasks also obey Telegram `help.getAppConfig` small/large
+    /// queue caps. The desktop app turns this off so the user's download concurrency
+    /// setting is authoritative and only flood cooldowns remain as a brake.
+    pub obey_app_config_queue: bool,
 }
 
 impl Default for EngineConfig {
@@ -79,6 +83,7 @@ impl EngineConfig {
             event_channel_capacity: 1024,
             max_file_ref_refreshes: 3,
             max_chunk_retries: 5,
+            obey_app_config_queue: true,
         }
     }
 

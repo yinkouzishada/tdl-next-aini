@@ -3720,3 +3720,127 @@ body.resizing * {
     justify-content: center;
   }
 }
+
+/* ---------- v1.3.0: download concurrency panel & batch retry ---------- */
+
+.appearance-current.fast {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: var(--warn-surface);
+  color: var(--warn);
+}
+
+.download-presets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.download-preset {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+}
+
+.download-preset:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.download-preset strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.download-preset span {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.download-preset.active {
+  border-color: var(--brand-blue);
+  background: var(--info-surface);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--brand-blue) 30%, transparent);
+}
+
+.download-preset:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.preset-note {
+  margin: 0 0 14px;
+}
+
+.quick-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.quick-pick {
+  min-width: 32px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.quick-pick:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.quick-pick.active {
+  border-color: var(--brand-blue);
+  background: var(--info-surface);
+  color: var(--brand-blue);
+  font-weight: 600;
+}
+
+.quick-pick:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.failed-hint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.failed-hint-row .btn {
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .download-presets {
+    grid-template-columns: 1fr;
+  }
+}

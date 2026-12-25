@@ -7,8 +7,9 @@ use crate::state::{
     ChatsPayload, DesktopState, DialogDto, DownloadDefaultsDto, DownloadFinishedPayload,
     DownloadPreviewDto, DownloadRequest, ForwardFinishedPayload, ForwardRequest, MediaPageDto,
     MediaStartedDto, NetworkSettingsDto, PeerRefDto, PreparedDto, ResumeTransferDto, ServeInfoDto,
-    ServeRequest, StartDownloadDto, TdataInspectDto, TransferRecordsDto, TransferRecordsQuery,
-    TransferSettingsDto, TransfersPayload, UploadFinishedPayload, UploadRequest,
+    RetryFailedTransfersDto, ServeRequest, StartDownloadDto, TdataInspectDto, TransferRecordsDto,
+    TransferRecordsQuery, TransferSettingsDto, TransferSettingsUpdate, TransfersPayload,
+    UploadFinishedPayload, UploadRequest,
 };
 
 fn emit_session_changed(app: &AppHandle) {
@@ -199,6 +200,13 @@ pub async fn resume_transfer(
 }
 
 #[tauri::command]
+pub async fn retry_failed_transfers(
+    state: State<'_, DesktopState>,
+) -> Result<RetryFailedTransfersDto, String> {
+    state.retry_failed_transfers().await
+}
+
+#[tauri::command]
 pub async fn get_network_settings(
     state: State<'_, DesktopState>,
 ) -> Result<NetworkSettingsDto, String> {
@@ -223,14 +231,9 @@ pub async fn get_transfer_settings(
 #[tauri::command]
 pub async fn set_transfer_settings(
     state: State<'_, DesktopState>,
-    threads: usize,
-    limit: usize,
-    pool_size: usize,
-    adaptive: bool,
+    req: TransferSettingsUpdate,
 ) -> Result<TransferSettingsDto, String> {
-    state
-        .set_transfer_settings(threads, limit, pool_size, adaptive)
-        .await
+    state.set_transfer_settings(req).await
 }
 
 #[tauri::command]
@@ -384,6 +387,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         pause_transfer,
         cancel_transfer,
         resume_transfer,
+        retry_failed_transfers,
         get_network_settings,
         set_network_proxy,
         get_transfer_settings,

@@ -107,6 +107,7 @@ fn options(output: &Path, start: Option<i32>, end: Option<i32>) -> ChatBackupOpt
         download_media: true,
         max_media_bytes: None,
         app_version: None,
+        media_workers: 4,
     }
 }
 

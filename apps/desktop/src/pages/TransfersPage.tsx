@@ -326,6 +326,7 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [retryAllBusy, setRetryAllBusy] = useState(false);
   const [live, setLive] = useState<Record<string, LiveTask>>({});
   const [samples, setSamples] = useState<{ t: number; speed: number }[]>([]);
 
@@ -590,6 +591,32 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
     }
   };
 
+  const retryAllFailed = async () => {
+    setRetryAllBusy(true);
+    try {
+      const result = await api.retryFailedTransfers();
+      if (result.queued > 0) {
+        const skippedNote =
+          result.skipped > 0 ? `；另有 ${result.skipped} 个上传/转发或信息不完整的任务已跳过` : "";
+        onToast(`已把 ${result.queued} 个失败下载加入队列排队${skippedNote}`);
+        setCategory("active");
+        setPage(1);
+        await fetchPage({ category: "active", page: 1, pageSize }, false);
+      } else {
+        onToast(
+          result.skipped > 0
+            ? "没有可重试的下载任务；上传与转发任务需重新运行原命令"
+            : "当前没有失败任务",
+          "error",
+        );
+      }
+    } catch (err) {
+      onToast(errorText(err), "error");
+    } finally {
+      setRetryAllBusy(false);
+    }
+  };
+
   const renderQueueRow = (row: Row) => {
     const active = ACTIVE_STATES.has(row.state);
     const failed = row.state === "Failed";
@@ -779,20 +806,30 @@ export default function TransfersPage({ boot, onGoAccounts, onToast }: Transfers
             <p>{loadError ? "读取失败，请点击右上角刷新重试。" : "正在读取传输记录…"}</p>
           </div>
         ) : isQueueTab ? (
-          queueRows.length === 0 ? (
-            <div className="empty-inline">
-              <p>{emptyText}</p>
-            </div>
-          ) : (
-            <>
-              {category === "failed" ? (
-                <div className="alert warn failed-hint" role="status">
-                  失败任务保留了断点：下载任务可直接点「重试下载」续传，也可以取消；上传与转发任务需重新发起。
-                </div>
-              ) : null}
+          <>
+            {category === "failed" ? (
+              <div className="alert warn failed-hint failed-hint-row" role="status">
+                <span>
+                  失败任务保留了断点：下载任务可单独「重试下载」，也可一键全部加入进行中队列排队；上传与转发任务需重新发起。
+                </span>
+                <button
+                  type="button"
+                  className="btn small primary"
+                  onClick={() => void retryAllFailed()}
+                  disabled={retryAllBusy || counts.failed === 0}
+                >
+                  {retryAllBusy ? "正在加入队列…" : "全部重试并排队"}
+                </button>
+              </div>
+            ) : null}
+            {queueRows.length === 0 ? (
+              <div className="empty-inline">
+                <p>{emptyText}</p>
+              </div>
+            ) : (
               <ul className="transfer-list">{queueRows.map(renderQueueRow)}</ul>
-            </>
-          )
+            )}
+          </>
         ) : historyRows.length === 0 ? (
           <div className="empty-inline">
             <p>{emptyText}</p>

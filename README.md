@@ -5,7 +5,7 @@
   A Rust rewrite inspired by <a href="https://github.com/iyear/tdl">iyear/tdl</a>: the <code>tdln</code> command line, a fullscreen terminal UI, and the installable Windows desktop client <b>TDL Next</b>.</p>
   <p><b>tdl-NEXT爱你</b> (repository <code>tdl-next-aini</code>) is a desktop-focused derivative of <a href="https://github.com/beautifulrem/tdl-next">beautifulrem/tdl-next</a>, distributed under the upstream <b>AGPL-3.0-only</b> license.</p>
   <p>
-    <img src="https://img.shields.io/badge/desktop-v1.2.1-blue?style=flat-square" alt="Desktop version: v1.2.1">
+    <img src="https://img.shields.io/badge/desktop-v1.3.0-blue?style=flat-square" alt="Desktop version: v1.3.0">
     <img src="https://img.shields.io/badge/rust-1.96%2B-orange?style=flat-square" alt="Rust 1.96+">
     <img src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square" alt="Tauri 2">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square" alt="License: AGPL-3.0-only"></a>
@@ -14,7 +14,7 @@
     <b>English</b> · <a href="README_zh.md">简体中文</a> · <a href="docs/gui/README.md">Desktop docs (Chinese)</a> · <a href="docs/README.md">Docs</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://linux.do">LINUX DO</a>
   </p>
   <a href="docs/assets/gui/desktop-chats-dark.png"><img src="docs/assets/gui/desktop-chats-dark.png" width="100%" alt="TDL Next desktop app, Chats and Media page, dark theme"></a>
-  <p><sub>TDL Next desktop v1.2.1, Chats &amp; Media page (offline demo data): chat list on the left, independently scrolling media grid on the right.</sub></p>
+  <p><sub>TDL Next desktop v1.3.0, Chats &amp; Media page (offline demo data): chat list on the left, independently scrolling media grid on the right.</sub></p>
 </div>
 
 > **Upstream credit**: Thanks to [beautifulrem/tdl-next](https://github.com/beautifulrem/tdl-next), author [beautifulrem](https://github.com/beautifulrem), original [iyear/tdl](https://github.com/iyear/tdl) author [iyear](https://github.com/iyear), and core contributors [XMLHexagram](https://github.com/XMLHexagram), [lenny-ts](https://github.com/lenny-ts), [ernado](https://github.com/ernado), [EzekialSA](https://github.com/EzekialSA), [cloverzrg](https://github.com/cloverzrg) and others. See [Acknowledgements & license](#acknowledgements--license) and [NOTICE](NOTICE).
@@ -39,7 +39,7 @@ All three share the same headless core, `tdl-engine`: tasks, chunk progress, acc
 - **Filters and safe filenames.** Select by extension, MIME prefix and byte size; filename templates cannot escape the destination directory.
 - **Secrets stay out of the database.** Session keys live in the OS keychain or an `Argon2id` + `ChaCha20-Poly1305` vault, never in SQLite. The desktop app passes 64-bit peer IDs and access hashes across IPC as decimal strings so JavaScript cannot lose precision.
 
-## Desktop app TDL Next (v1.2.1)
+## Desktop app TDL Next (v1.3.0)
 
 Located in `apps/desktop/`: **Tauri 2 + React 19 + TypeScript + Vite**, with the Rust backend embedding `tdl-engine`. Ships as a per-user NSIS installer for Windows 10/11 x64 (no administrator rights required). **The desktop UI is currently in Simplified Chinese.**
 
@@ -50,10 +50,10 @@ Located in `apps/desktop/`: **Tauri 2 + React 19 + TypeScript + Vite**, with the
 | **Accounts** | QR login, phone-code login with optional two-step password, Telegram Desktop `tdata` import; switch between multi-account namespaces, log out, inspect warnings |
 | **Chats & Media** | Search and filter chats (all / private / groups / channels / forums); page through photos, videos, audio and files in recent messages; lazy-loaded thumbnails with icon fallback; cards show size, message ID, date, MIME type and caption; one-click download to the default directory; independent scrolling media pane |
 | **Downloads** | Sources from links or exported files; preview plan (destinations, sizes, skip counters); extension, MIME and size filters; template, resume, skip-same, descending order, takeout, album grouping, rewrite-extension, restart and overwrite options; a local streaming panel showing the allowlisted URL, bearer token and a copyable `mpv --http-header-fields` command |
-| **Transfers** | Active tasks and all history grouped into In progress / Failed / Completed / Canceled; a dedicated **Failed** tab with error reasons and one-click **Retry download** (resumes from checkpoints) or Cancel; page size 30 / 50 / 100 with first / previous / numbered / next / last navigation; live progress, workers and rate-limit cooldown; pause / resume / cancel; throughput chart (250 ms sampling, 60 s window, gradient area chart); four summary cards |
+| **Transfers** | Active tasks and all history grouped into In progress / Failed / Completed / Canceled; a dedicated **Failed** tab with error reasons and one-click **Retry download** (resumes from checkpoints) or Cancel, plus **Retry all & queue** that moves every failed download into the in-progress queue (bounded by the download concurrency setting); page size 30 / 50 / 100 with first / previous / numbered / next / last navigation; live progress, workers and rate-limit cooldown; pause / resume / cancel; throughput chart (250 ms sampling, 60 s window, gradient area chart); four summary cards |
 | **Send** | Upload local files or folders to a chat/topic with caption, photo mode, album grouping and remove-after-upload; forward or clone messages with edit, silent, single, descending, drop-author, drop-caption and dry-run options |
 | **Backup** | Single-chat full export to HTML + structured JSON; optional time range, original-media download switch and output directory; job cards show phase progress, message/media counts, current file, failure details, with pause / resume / remove / open-folder actions |
-| **Settings** | Official appearance presets (light/dark + accent), network proxy (follow environment / direct / manual), transfer tuning (`threads` / `limit` / `pool` / AIMD), runtime information and replayable onboarding |
+| **Settings** | Official appearance presets (light/dark + accent), network proxy (follow environment / direct / manual), **download concurrency** (concurrent downloads, backup workers, per-file chunk threads, auto/manual connection pool, AIMD, obey Telegram queue hints, Balanced / Fast / Extreme presets), runtime information and replayable onboarding |
 
 **Interface details**
 
@@ -91,6 +91,37 @@ You can also pick **dark / light / follow system** separately from any of **8 ac
   </tr>
 </table>
 
+### Download speed & concurrency (v1.3.0)
+
+Telegram serves files in 512 KiB chunks over request/response `upload.getFile` calls, so single-connection throughput is bound by round-trip time:
+
+```text
+throughput ≈ in-flight chunks × 512 KiB ÷ RTT
+```
+
+v1.3.0 removes the internal caps that used to hold concurrency down and turns them into settings:
+
+| Limit | v1.2.1 behaviour | v1.3.0 behaviour |
+|---|---|---|
+| Concurrent download files | Default 2 | **Concurrent downloads** 1–64, default Fast preset 10, with quick picks 2 / 4 / 8 / 10 / 15 / 20 |
+| Telegram queue hints | Enforced `appConfig` suggestion: 5 small / 2 large (>10 MiB), capping even a higher `limit` back to 2 | Default **user setting wins**; tick “obey Telegram queue hints” to restore the old behaviour |
+| Backup media workers | Hard-coded 4, also capped by the 5 / 2 hints | **Backup media downloads** 1–64, defaults to following the main setting; does not consume ordinary download slots |
+| Per-file chunk threads | Default 4; AIMD on by default (starts at 2, +1 per 8 successes, halves on RTT spikes) | 1–64; Fast/Extreme presets disable AIMD and keep fixed `threads` parallelism (flood waits still apply) |
+| Connection pool | Default 8 | Auto = `min(64, max(16, (downloads + backup workers) × threads ÷ 8))`, or manual 1–64 |
+
+| Preset | Downloads | Backup | threads | pool | AIMD | Obey queue hints |
+|---|---|---|---|---|---|---|
+| Balanced | 4 | follow | 8 | auto (16) | on | off |
+| **Fast (default)** | **10** | follow | **16** | auto (40) | off | off |
+| Extreme | 20 | follow | 16 | auto (64) | off | off |
+
+- Fresh installs and upgrades from older versions automatically adopt the **Fast** preset on first v1.3.0 launch (the concurrency fields in `desktop.json` are migrated); afterwards switch presets or fine-tune fields under Settings → Download concurrency. Saving rebuilds the engine connection, so active tasks may pause and can be resumed from Transfers.
+- Chunk size stays at 512 KiB: upstream `grammers-mtproto 0.12.0` rejects frames above 1,044,368 bytes, so 1 MiB responses would exceed its limit. Without forking the protocol crate, speed comes from concurrency rather than larger chunks.
+- Ceiling and risks: more concurrency gets closer to the proxy/line limit but makes `FLOOD_WAIT` or non-Premium `FLOOD_PREMIUM_WAIT` more likely; cooldowns and retries still apply. Start with Fast and move to Extreme after it is stable. 3 GB/s needs 24 Gbps, unrealistic on home broadband/proxies; the practical goal is saturating your line or proxy node (commonly tens of MB/s).
+- The **Retry all & queue** button under Transfers → Failed moves every failed download into the in-progress queue at once (scheduled by the concurrent-downloads setting); uploads/forwards that cannot be resumed are skipped with a notice.
+
+<img src="docs/assets/gui/desktop-settings-concurrency.png" alt="Download concurrency panel: three presets, concurrent downloads, backup workers, threads and automatic pool">
+
 ### Backup & export
 
 The desktop Backup page exports a whole chat as offline HTML plus structured JSON, not just a media file list:
@@ -115,7 +146,7 @@ Every export gets a unique directory `<root>/<chat title>_<UTC timestamp>/`. The
 | Original media | Optional switch. When on, files download into the matching `media/` folders using the engine's chunked `.part` + bitmap resume. When off, only metadata and HTML/JSON are written and the output stays small |
 | Resume | Working directory `<output dir>/.tdln-export/` holds `state.json`, `messages.jsonl`, `media_index.jsonl` and `media_status.jsonl`. Pausing, quitting, rebooting or cancelling keeps the checkpoint; clicking Continue resumes from it. Re-running into the same directory is rejected unless namespace, chat, range, formats and media switch all match. A v1.1.0 single-cursor checkpoint is upgraded automatically to range scanning in v1.2.0 |
 | Parallel scan | After fetching the newest page to learn the top message ID, the remaining ID space is split into up to **6 disjoint ranges** scanned concurrently (100 messages per page). A single coordinator deduplicates, counts and writes; histories under 500 messages stay in one range |
-| Parallel media | **4 workers** download media files concurrently. Each file uses a deterministic task ID derived from namespace + output directory + message ID, so paused downloads resume their `.part` files. Backup media only consumes Telegram's `appConfig` queue slots (small/large), not the user-facing “concurrent transfers” limit |
+| Parallel media | Backup media workers follow the Settings “backup media downloads” value (default: follow concurrent downloads, 1–64; no longer hard-coded to 4). Each file uses a deterministic task ID derived from namespace + output directory + message ID, so paused downloads resume their `.part` files. Backup media do not consume ordinary download slots; by default Telegram's `appConfig` queue hints no longer cap them (enable “obey Telegram queue hints” in Settings to restore the old behaviour) |
 | Timeout retry | Telegram file-fetch timeouts (`RPC -503: Timeout caused by upload.getFile`) are treated as transient and retried chunk by chunk with backoff. A failed backup media file is retried twice more automatically (2 s / 4 s delays); anything still failing lands in **Transfers → Failed** for manual **Retry download** |
 | Folder naming | For `<chat title>_<UTC timestamp>` backup folders, Windows-forbidden and control characters become spaces, repeated spaces collapse, leading/trailing spaces and dots are trimmed, an empty title falls back to `未命名会话` (unnamed chat), and the title prefix is capped at 80 characters before the original timestamp suffix and collision counter |
 | Batched writes | `messages.jsonl` and `media_index.jsonl` use 64 KB buffered appends; logs are flushed, `sync_data`'d and `state.json` saved only every 8 pages or ~0.8 s; `media_status.jsonl` flushes every 16 records; progress events are throttled to about one per 120 ms |
@@ -123,7 +154,7 @@ Every export gets a unique directory `<root>/<chat title>_<UTC timestamp>/`. The
 **Things to know**
 
 - One job exports one chat. Batch/all-account export has no UI yet (backend options and job records leave room for it).
-- After an export completes, media that failed to download are not retried automatically; the failure list stays on the job card and in the export statistics. Re-export or download them manually from the Chats page.
+- After an export completes, media that failed to download are not retried automatically; the failure list stays on the job card and in the export statistics. Retry them individually or with **Retry all & queue** under Transfers → Failed, or download them manually from the Chats page.
 - Deleted messages, edit history and end-to-end encrypted secret chats are outside what the Telegram API can export.
 - Check free disk space before exporting a large channel (media total with the original-media switch on). Exports can be paused at any time.
 
@@ -131,7 +162,7 @@ Every export gets a unique directory `<root>/<chat title>_<UTC timestamp>/`. The
 
 ### Install the desktop app (Windows)
 
-Download the latest `TDL.Next_1.2.1_x64-setup.exe` (with `SHA256SUMS.txt`) from [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest), or use a build from this repository (`apps/desktop/src-tauri/target/release/bundle/nsis/`). It is a per-user NSIS installer:
+Download the latest `TDL.Next_1.3.0_x64-setup.exe` (with `SHA256SUMS.txt`) from [Releases](https://github.com/yinkouzishada/tdl-next-aini/releases/latest), or use a build from this repository (`apps/desktop/src-tauri/target/release/bundle/nsis/`). It is a per-user NSIS installer:
 
 - Requires Windows 10/11 x64 and the WebView2 Runtime (built into Windows 11; the installer embeds a bootstrapper and installs it online when missing).
 - No administrator rights; installs to `%LOCALAPPDATA%\TDL Next` by default. If you choose another directory, uninstall using the `uninstall.exe` there.
@@ -140,7 +171,7 @@ Download the latest `TDL.Next_1.2.1_x64-setup.exe` (with `SHA256SUMS.txt`) from 
 - Silent install / uninstall:
 
 ```powershell
-& ".\TDL.Next_1.2.1_x64-setup.exe" /S
+& ".\TDL.Next_1.3.0_x64-setup.exe" /S
 & "$env:LOCALAPPDATA\TDL Next\uninstall.exe" /S
 ```
 
@@ -159,7 +190,7 @@ cd apps/desktop
 npm install
 npm run tauri dev      # dev mode: Vite + Tauri window with hot reload
 npm run tauri build    # release build + installer
-# artifact: apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.2.1_x64-setup.exe
+# artifact: apps/desktop/src-tauri/target/release/bundle/nsis/TDL Next_1.3.0_x64-setup.exe
 ```
 
 Frontend type check and build: `npm run build` (`tsc --noEmit && vite build`).
@@ -223,10 +254,14 @@ Prebuilt archives, provenance checks, proxies and shell completions are covered 
 {
   "proxy": "socks5://127.0.0.1:7890",
   "tuning": {
-    "threads": 8,
-    "limit": 2,
-    "pool_size": 16,
-    "adaptive": false
+    "threads": 16,
+    "limit": 10,
+    "pool_size": 40,
+    "adaptive": false,
+    "backup_workers": null,
+    "pool_auto": true,
+    "obey_app_config_queue": false,
+    "schema_version": 2
   }
 }
 ```
@@ -234,10 +269,13 @@ Prebuilt archives, provenance checks, proxies and shell completions are covered 
 | Setting / variable | Meaning |
 |---|---|
 | `proxy` (Settings → Network proxy) | Accepts `socks5://`, `socks5h://` (remote DNS), `http://`, `https://`, optionally with `user:pass@`. A saved manual proxy or direct mode takes precedence over `TDLN_PROXY`; “follow environment” reads `TDLN_PROXY` |
-| `tuning.threads` (initial value from `TDLN_THREADS`) | Chunk concurrency per task, 1–64 (default 4): how many chunks of one file are fetched at once |
-| `tuning.limit` (initial value from `TDLN_LIMIT`) | Concurrent transfer tasks, 1–64 (default 2) |
-| `tuning.pool_size` (initial value from `TDLN_POOL`) | Media connection pool size per data center, 1–64 (default 8) |
-| `tuning.adaptive` | Adaptive concurrency (AIMD), on by default; halves concurrency on FloodWait, transient errors or latency spikes and ramps back up after sustained success |
+| `tuning.limit` (initial value from `TDLN_LIMIT`) | Concurrent downloads, 1–64 (desktop default 10; old configs migrate to the Fast preset on first launch) |
+| `tuning.threads` (initial value from `TDLN_THREADS`) | Chunk concurrency per file, 1–64 (desktop default 16): how many chunks of one file are fetched at once |
+| `tuning.backup_workers` | Backup media downloads, 1–64; `null` follows `limit` (default) |
+| `tuning.pool_auto` / `tuning.pool_size` (initial value from `TDLN_POOL`) | With `pool_auto=true` the pool is `min(64, max(16, (limit + backup_workers) × threads ÷ 8))`; otherwise `pool_size` (1–64) is used |
+| `tuning.adaptive` | Adaptive concurrency (AIMD); off in Fast/Extreme presets, on in Balanced. When off, fixed `threads` parallelism is used while FloodWait waits still apply |
+| `tuning.obey_app_config_queue` | `false` by default (user setting wins); `true` also enforces Telegram `appConfig` small/large queue hints (default 5 / 2) |
+| `tuning.schema_version` | Config migration marker (currently 2; missing or `< 2` adopts the Fast preset at startup) |
 | `TDLN_DATA_DIR` / `TDLN_DOWNLOAD_DIR` / `TDLN_EXPORT_DIR` | Data directory, default download directory and default backup export root (each export can still choose another output directory in the UI) |
 
 > Saving a proxy or transfer tuning rebuilds engine connections: running backup jobs are paused and resumable, while active ordinary transfers may be interrupted and shown as resumable on the Transfers page — resume them from there.
@@ -345,10 +383,11 @@ Representative loopback results on an Apple M4 (engine 0.2.4; the 1 GiB download
 | 4 GiB streaming download (8,192 chunks) | 3,056.2 ms (1.31 GiB/s) | — | 23.5 MiB |
 | Warm `--help` / `version` startup (`hyperfine`) | 4.6–12.0 ms | 19.7–34.6 ms | 8.9 MiB |
 
-## Known limitations (desktop v1.2.1)
+## Known limitations (desktop v1.3.0)
 
 - **UI language**: the desktop interface is Simplified Chinese only; CLI/TUI messages and these docs are in English.
-- **Backup scope**: one chat per job; batch/all-account export has no UI yet. Transient timeouts are retried automatically; media still failing stay listed under **Transfers → Failed** for manual retry or cancel and are not retried again after the job finishes.
+- **Backup scope**: one chat per job; batch/all-account export has no UI yet. Transient timeouts are retried automatically; media still failing stay listed under **Transfers → Failed** for individual retry, cancel or **Retry all & queue**, and are not retried again after the job finishes.
+- **Download concurrency**: concurrent downloads, backup workers and threads are configurable; high concurrency may trigger Telegram `FLOOD_WAIT` or the `FLOOD_PREMIUM_WAIT` throttle for non-Premium accounts. The chunk size stays at 512 KiB (limited by the upstream `grammers-mtproto 0.12.0` frame ceiling); speed comes from concurrency, not larger chunks.
 - **Date grouping**: HTML day separators group by UTC date; timestamps are rendered in the browser's local time zone.
 - **Resume scope**: the Transfers page can pause/resume/retry/cancel downloads; interrupted or failed uploads and forwards/clones must be started again (the engine can rerun the original command, matching the upstream TUI).
 - **Connection rebuild**: saving a proxy or transfer tuning rebuilds engine connections and may interrupt active transfers; running backup jobs are paused and resumable.
